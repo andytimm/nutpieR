@@ -227,7 +227,8 @@ adaptation. Only used when \code{adaptation = "low_rank"}; ignored otherwise.
 Default \code{NULL} keeps the nuts-rs default (currently \code{1e-5}).}
 
 \item{mass_matrix_eigval_cutoff}{Eigenvalue cutoff for low-rank mass matrix.
-Eigenvalues outside \verb{(1/cutoff, cutoff)} are ignored. Only used when
+Only eigenvalues strictly below \code{1/cutoff} or strictly above \code{cutoff}
+are retained in the low-rank correction. Only used when
 \code{adaptation = "low_rank"}; ignored otherwise. Default \code{NULL} keeps the
 nuts-rs default (currently \code{2.0}).}
 

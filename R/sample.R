@@ -165,7 +165,8 @@
 #'   adaptation. Only used when `adaptation = "low_rank"`; ignored otherwise.
 #'   Default `NULL` keeps the nuts-rs default (currently `1e-5`).
 #' @param mass_matrix_eigval_cutoff Eigenvalue cutoff for low-rank mass matrix.
-#'   Eigenvalues outside `(1/cutoff, cutoff)` are ignored. Only used when
+#'   Only eigenvalues strictly below `1/cutoff` or strictly above `cutoff`
+#'   are retained in the low-rank correction. Only used when
 #'   `adaptation = "low_rank"`; ignored otherwise. Default `NULL` keeps the
 #'   nuts-rs default (currently `2.0`).
 #' @param walnuts Experimental within-orbit adaptive step sizes (WALNUTS).
