@@ -33,6 +33,7 @@ jobs:
         shell: Rscript {0}
         run: install.packages(c("cli", "digest", "jsonlite", "posterior", "processx", "ps", "rlang", "testthat", "withr", "callr"))
       - name: Install release build
+        shell: bash
         run: R CMD INSTALL .
       - name: Compile Stan and sample
         shell: Rscript {0}
