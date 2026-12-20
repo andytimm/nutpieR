@@ -30,6 +30,22 @@ remotes::install_github("andytimm/nutpieR")
   - Linux: `build-essential` (Debian/Ubuntu) or equivalent
 - **Rust**: `rustc >= 1.88` and `cargo` ([install via rustup](https://rustup.rs/)) — only needed when installing from source
 
+### Using a local BridgeStan build
+
+By default nutpieR downloads BridgeStan 2.9.0 (Stan 2.39). To use newer
+Stan functions, point `BRIDGESTAN` at a trusted BridgeStan source tree
+with the matching Stan submodules and compiler, for example:
+
+```r
+Sys.setenv(BRIDGESTAN = path.expand("~/code/bridgestan"))
+model <- nutpie_compile_model("model.stan")
+Sys.unsetenv("BRIDGESTAN")  # use the default for future compilations
+```
+
+Use a writable, separate checkout for each revision. nutpieR runs its
+Makefile, which writes build artifacts, but does not patch its sources.
+Recompile older models after upgrading: the bindings require the 2.9 C API.
+
 ## Usage
 
 ```r

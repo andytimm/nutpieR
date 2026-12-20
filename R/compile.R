@@ -1,7 +1,11 @@
 #' Compile a Stan model
 #'
 #' Compiles a Stan model to a shared library using BridgeStan.
-#' Downloads BridgeStan sources on first use (this is slow).
+#' Downloads BridgeStan sources on first use unless `BRIDGESTAN` points to
+#' a trusted, writable BridgeStan source directory (2.9.0 or compatible newer
+#' version, including Stan and its submodules). The build runs its Makefile
+#' and writes build artifacts there. nutpieR does not patch that tree.
+#' Use a fresh directory when changing revisions or build settings.
 #'
 #' @section Caching:
 #'
@@ -61,14 +65,8 @@
 #'   output-mode arguments such as `--auto-format` here; if supplied with an
 #'   include model, nutpieR compiles fresh rather than risking a cache hit.
 #' @param compile_args Character vector of extra arguments passed to `make`
-#'   during compilation. On macOS, nutpieR keeps Stan's fast process-wide
-#'   `tbbmalloc_proxy` allocator but patches its bundled source to be safe
-#'   (GitHub #36); this is automatic and idempotent. Set
-#'   `NUTPIER_NO_TBB_PROXY_PATCH=1` to skip the patch, or pass
-#'   `"TBB_LIBRARIES=tbb"` here to drop the proxy entirely (safe, but ~17%
-#'   slower on large, many-chain models). If an unpatched proxy is loaded,
-#'   nutpieR stops sampling and asks you to restart R because all subsequent R
-#'   allocations in that process are unsafe.
+#'   during compilation. nutpieR always enables `STAN_THREADS` for parallel
+#'   chains. On macOS, it links core TBB without the process-wide allocator.
 #' @param verbose Integer controlling compilation output. `0` = silent,
 #'   `1` (default) = print status messages.
 #'   Compiler output is captured and shown if the build fails.
@@ -154,13 +152,16 @@ compile_stan_model <- function(stan_file, stanc_args, compile_args) {
   if (!endsWith(stan_file, ".stan")) stop("File must be a .stan file", call. = FALSE)
   target <- paste0(sub("[.]stan$", "", stan_file), "_model.so")
   flags <- c(paste0("--include-paths=", dirname(stan_file)), stanc_args)
-  args <- c(target, compile_args, paste0("STANCFLAGS=", paste(flags, collapse = " ")))
+  # Command-line assignments take precedence over make/local and the environment.
+  args <- c(target, compile_args, "STAN_THREADS=true",
+            if (Sys.info()[["sysname"]] == "Darwin") "TBB_LIBRARIES=tbb",
+            paste0("STANCFLAGS=", paste(flags, collapse = " ")))
   wd <- prepare_bridgestan_build()
   logs <- tempfile(c("nutpieR-make-out-", "nutpieR-make-err-"))
   on.exit(unlink(logs), add = TRUE)
   suspendInterrupts({
     make <- processx::process$new(
-      "make", args, wd = wd, env = c("current", STAN_THREADS = "true"),
+      "make", args, wd = wd,
       stdout = logs[1L], stderr = logs[2L], cleanup_tree = TRUE, windows_hide_window = TRUE
     )
     on.exit(suspendInterrupts({

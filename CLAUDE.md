@@ -104,15 +104,17 @@ loop; `devtools::test(filter = "progress")` iterates on progress tests.
 
 ## BridgeStan Patch
 
-We carry a patched bridgestan 2.8.0 in `src/rust/patches/bridgestan-2.8.0/`, referenced via `[patch.crates-io]` in Cargo.toml. Three changes from upstream:
+We carry a patched bridgestan 2.9.0 in `src/rust/patches/bridgestan-2.9.0/`, referenced via `[patch.crates-io]` in Cargo.toml. Local changes:
 
-1. **Pre-generated bindings** (`src/pregenerated_bindings.rs`): bindgen output for 22 `bs_*` FFI symbols, generated once. The `build.rs` copies this file instead of running bindgen. Eliminates LLVM/libclang requirement on all platforms.
+1. **Pre-generated bindings** (`src/pregenerated_bindings.rs`): bindgen output for 23 `bs_*` FFI symbols, generated once. The `build.rs` copies this file instead of running bindgen. Eliminates LLVM/libclang requirement on all platforms.
 
-2. **Root cause**: upstream bridgestan runs bindgen with `dynamic_link_require_all(true)` and no allowlist. On Windows, system headers inject CRT symbols that `from_library()` then tries to resolve from the Stan model DLL — causing `GetProcAddress` error 127. Our pre-generated bindings contain only BridgeStan symbols; the patched `build.rs` copies them and does not run bindgen or apply an allowlist. An upstream `bs_.*` allowlist would address the original cause.
+   **Root cause**: upstream bridgestan runs bindgen with `dynamic_link_require_all(true)` and no allowlist. On Windows, system headers inject CRT symbols that `from_library()` then tries to resolve from the Stan model DLL — causing `GetProcAddress` error 127. Our pre-generated bindings contain only BridgeStan symbols; the patched `build.rs` copies them and does not run bindgen or apply an allowlist. An upstream `bs_.*` allowlist would address the original cause.
 
-3. **OS trust store for downloads** (`src/download.rs`): `download_bridgestan_src()` builds a ureq agent with `RootCerts::PlatformVerifier` (ureq `platform-verifier` feature) instead of the bundled webpki-roots, so TLS-intercepting corporate proxies with a system-installed CA work (issue #30). Also worth upstreaming.
+2. **OS trust store for downloads** (`src/download.rs`): `download_bridgestan_src()` builds a ureq agent with `RootCerts::PlatformVerifier` (ureq `platform-verifier` feature) instead of the bundled webpki-roots, so TLS-intercepting corporate proxies with a system-installed CA work (issue #30). Also worth upstreaming.
 
-We also pin the vendored crate to `edition = "2021"` (upstream 2.8.0 ships edition 2024). The pre-generated bindings are a bindgen edition-2021 artifact, so under edition 2024 they trip 43 `unsafe_op_in_unsafe_fn` warnings; staying on 2021 keeps the build warning-free without suppression. `bridgestan.h` was byte-identical from 2.7.0 → 2.8.0, so `pregenerated_bindings.rs` carried over unchanged — no bindgen/libclang regeneration was needed for this bump.
+3. **Rust edition**: Keep both vendored manifests and the generated bindings on edition 2021 (upstream uses 2024).
+
+BridgeStan 2.9.0 adds `bs_param_initialize`. The loader requires all 23 symbols, so models built with older BridgeStan versions must be recompiled.
 
 **Regenerating bindings**: If BridgeStan updates its C API, use a temporary
 bindgen-enabled build with both the upstream bindgen build dependency and its
@@ -140,7 +142,7 @@ Stan models with `STAN_THREADS=true` need `tbb.dll` on PATH. `add_tbb_to_path()`
 
 Use `DESCRIPTION` for R dependencies and `src/rust/Cargo.toml` / `Cargo.lock`
 for Rust versions. Core dependencies include nuts-rs 0.19.1 with Arrow,
-extendr-api 0.9.0, patched BridgeStan 2.8, and Arrow 59. Keep Arrow and rand
+extendr-api 0.9.0, patched BridgeStan 2.9, and Arrow 59. Keep Arrow and rand
 compatible with nuts-rs. The diagonal settings type is `DiagNutsSettings`;
 low-rank adaptation uses `LowRankNutsSettings`.
 
