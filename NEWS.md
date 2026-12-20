@@ -1,25 +1,25 @@
 # nutpieR 1.10.0
 
-* Updated BridgeStan to 2.9.0. Set `BRIDGESTAN` to use a local source tree.
-  Recompile models built with earlier BridgeStan versions.
-* BridgeStan now initializes explicit `init` values and checks the log density.
-  Seeded random starts can change. `init = NULL` is unchanged.
-* macOS builds now use core TBB without replacing R's allocator or patching
-  BridgeStan sources.
-
-* Stopping a sampler run now raises an R interrupt without a Rust panic message.
-* Stopping a model build cancels the compiler without reporting a compile failure.
-
-* Added per-chain progress rows on ANSI-capable consoles with cli >= 3.6.6.9000,
-  keeping the aggregate rough ETA. Short panes, older cli versions, and custom
-  `chain_format` values retain the single bar; `options(cli.progress_multiline = FALSE)` opts out.
-* Updated nuts-rs to 0.19.1, including its default soft gradient clipping.
-  Building from source now requires Rust 1.88 or later.
-* Unified sampling cleanup for Stan models and custom density kernels.
-* Per-chain initial values now map to the corresponding output chains.
-* Added opt-in experimental WALNUTS sampling via `walnuts = TRUE` or a
-  named list of controls, with gradient-work diagnostics and progress.
-  Check R-hat and ESS: chains can mix poorly even without divergences.
+* Improved sampling progress tracking, including per-chain progress bars,
+  step sizes, divergences and gradient counts. Multiline progress requires
+  cli >= 3.6.6.9000 and an ANSI-capable terminal or RStudio/Positron console.
+  Older cli versions retain the original progress bar.
+* Added experimental WALNUTS sampling via `walnuts = TRUE`. WALNUTS can help
+  with particularly difficult posterior geometry, but this experimental
+  version can mix poorly even without divergences. Check R-hat and ESS
+  and compare with ordinary NUTS.
+* Updated BridgeStan to 2.9.0. Previously compiled models need recompiling.
+  macOS builds no longer patch BridgeStan sources or replace R's memory
+  allocator.
+* Set the `BRIDGESTAN` environment variable to point to a local BridgeStan
+  source tree, for example to use Stan 2.40 functions with BridgeStan main.
+* Updated nuts-rs to 0.19.1, including soft gradient clipping for extreme
+  gradients. Building from source now requires Rust 1.88 or later.
+* BridgeStan now handles explicit initialization, including random completion
+  of partial starts and log-density checks. Seeded random starts may differ
+  from earlier versions. `init = NULL` is unchanged.
+* Interrupting sampling or compilation now stops the underlying workers
+  and returns control to R without an error or panic message.
 
 # nutpieR 1.9.2
 
