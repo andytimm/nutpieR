@@ -138,7 +138,8 @@ init_json <- function(values, dims) {
     }
     values[[name]] <- if (length(shape)) array(as.numeric(x), shape) else jsonlite::unbox(as.numeric(x))
   }
-  as.character(jsonlite::toJSON(values, digits = NA))
+  # Preserve interior starts one ULP from a constraint boundary.
+  as.character(jsonlite::toJSON(values, digits = I(17)))
 }
 
 #' Heuristic: a list is a "single param list" if it is named and no element is

@@ -26,9 +26,13 @@ test_that("full and partial inits preserve constrained shapes and dependent boun
   )
   expect_equal(roundtrip(init), list(unlist(init, use.names = FALSE)))
 
+  # Do not round an interior start onto the upper bound during JSON encoding.
+  init$lo <- 0
+  init$x <- 1 - .Machine$double.eps
+  expect_lt(tail(roundtrip(init)[[1]], 1), 1)
+
   # Stan randomizes omitted values before applying the supplied bounds.
   # With lo = 10 no random x could fall in [10, 11].
-  init$lo <- 0
   init$x <- NULL
   partial <- roundtrip(init)
   expect_length(partial, 2L)

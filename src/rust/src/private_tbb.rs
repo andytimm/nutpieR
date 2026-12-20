@@ -132,7 +132,7 @@ fn check_dependencies(deps: &[String]) -> Result<(), String> {
         if (name.starts_with("libtbb") && name != CORE)
             || (name.starts_with("n_p") || name.starts_with("n_m")) && name.ends_with(".dylib")
         {
-            return Err(format!("unsupported Stan TBB dependency {dep}; recompile with cache = FALSE and TBB_LIBRARIES=tbb"));
+            return Err(format!("unsupported Stan TBB dependency {dep}; recompile the original Stan source with nutpie_compile_model() before sampling"));
         }
     }
     Ok(())
