@@ -1,4 +1,9 @@
-# nutpieR (development)
+# nutpieR 1.10.0
+
+* Updated BridgeStan to 2.9.0. Set `BRIDGESTAN` to use a local source tree.
+  Recompile models built with earlier BridgeStan versions.
+* macOS builds now use core TBB without replacing R's allocator or patching
+  BridgeStan sources.
 
 * Stopping a sampler run now raises an R interrupt without a Rust panic message.
 * Stopping a model build cancels the compiler without reporting a compile failure.
@@ -12,6 +17,7 @@
 * Per-chain initial values now map to the corresponding output chains.
 * Added opt-in experimental WALNUTS sampling via `walnuts = TRUE` or a
   named list of controls, with gradient-work diagnostics and progress.
+  Check R-hat and ESS: chains can mix poorly even without divergences.
 
 # nutpieR 1.9.2
 
