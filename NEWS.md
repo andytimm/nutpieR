@@ -2,7 +2,8 @@
 
 * Improved sampling progress tracking, including per-chain progress bars,
   step sizes, divergences and gradient counts. Multiline progress requires
-  cli >= 3.6.6.9000 and an ANSI-capable terminal or RStudio/Positron console.
+  cli >= 3.6.6.9000 and an ANSI-capable terminal, RStudio 2026.06.0+242 or
+  later, or the Positron R Console (no minimum version checked by cli).
   Older cli versions retain the original progress bar.
 * Added experimental WALNUTS sampling via `walnuts = TRUE`. WALNUTS can help
   with particularly difficult posterior geometry, but this experimental

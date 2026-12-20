@@ -105,8 +105,10 @@ With the default \code{chain_format}, \code{"auto"}/\code{"cli"} show per-chain 
 on ANSI-capable consoles with \verb{cli >= 3.6.6.9000}, keeping the same
 aggregate rough ETA. Short panes use one bar; per-chain rows return when
 the pane has room again. If height is unknown at startup, at most four
-chains get separate rows. Console support (including Positron and recent
-RStudio) is detected by \code{cli}. Set \code{options(cli.progress_multiline = FALSE)}
+chains get separate rows. For the RStudio Console, use RStudio 2026.06.0+242
+or later. For the Positron R Console, \code{cli} checks that
+\code{.Platform$GUI == "Positron"}, not the IDE version. Run \code{cli::is_ansi_tty()}
+in the console to check support. Set \code{options(cli.progress_multiline = FALSE)}
 to keep the aggregate single bar. \code{cli} 3.6.6 and earlier retain that bar;
 no upgrade is required or installed automatically. Custom \code{chain_format}
 values keep the existing aggregate layout. \code{"text"} and \code{"none"} are unchanged.}
