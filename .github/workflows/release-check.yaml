@@ -1,0 +1,48 @@
+name: Release smoke
+
+'on':
+  push:
+    branches: [ci/nutpier-110-smoke]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      NOT_CRAN: 'true'
+      DEBUG: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+          use-public-rspm: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add Windows Rust target for Rtools
+        if: runner.os == 'Windows'
+        run: rustup target add x86_64-pc-windows-gnu
+      - uses: r-lib/actions/setup-r-dependencies@v2
+      - name: Install release build
+        run: R CMD INSTALL .
+      - name: Compile Stan and sample
+        shell: Rscript {0}
+        run: |
+          library(nutpieR)
+          model <- nutpie_compile_model(code = "parameters { real x; } model { x ~ std_normal(); }")
+          fit <- nutpie_sample(model, num_chains = 2L, num_warmup = 100L,
+                               num_draws = 50L, seed = 42L, progress = "none")
+          stopifnot(posterior::ndraws(fit) == 100L, all(is.finite(fit[, , "x"])))
+      - name: Run testthat against installed package
+        shell: Rscript {0}
+        run: |
+          library(nutpieR)
+          library(testthat)
+          test_dir("tests/testthat", package = "nutpieR", reporter = "summary", stop_on_failure = TRUE)
