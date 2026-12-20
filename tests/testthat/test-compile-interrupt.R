@@ -42,7 +42,12 @@ test_that("interrupting a cold build stops make and its compiler before retry", 
   # a surviving compiler would run to the 10-second watchdog above.
   stopped <- function(pid) {
     tryCatch(ps::ps_wait(ps::ps_handle(pid), timeout = 1000L),
-             no_such_process = function(e) TRUE)
+             no_such_process = function(e) TRUE,
+             # Linux may lose /proc/<pid> while ps_handle() reads it.
+             os_error = function(e) {
+               if (file.exists("/proc/self") && !dir.exists(file.path("/proc", pid))) return(TRUE)
+               stop(e)
+             })
   }
   expect_true(all(vapply(pids, stopped, logical(1))))
   entry <- dirname(dirname(targets()[1L]))
