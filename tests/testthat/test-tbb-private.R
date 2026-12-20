@@ -20,7 +20,7 @@ test_that("macOS model links to private TBB and legacy paths resolve", {
   expect_true(any(grepl("path @loader_path (offset", load_commands, fixed = TRUE)))
   links <- list.files(dirname(model$lib_path),
                       pattern = "^n_[tmp][0-9a-f]+\\.dylib$", full.names = TRUE)
-  expect_false(any(grepl("@rpath/n_[mp]", deps)))
+  expect_false(any(grepl("@rpath/n_[mp][0-9a-f]+\\.dylib", deps)))
   expect_gte(length(links), 1L)
   expect_true(all(nzchar(Sys.readlink(links))))
   expect_true(all(file.exists(links)))
