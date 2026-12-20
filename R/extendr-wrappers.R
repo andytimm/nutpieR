@@ -1,4 +1,4 @@
-#' Return the linked BridgeStan crate version, e.g. "2.8.0". Used by the
+#' Return the linked BridgeStan crate version, e.g. "2.9.0". Used by the
 
 # nolint start
 
@@ -14,7 +14,7 @@ bridgestan_version <- function() .Call(wrap__bridgestan_version)
 #' @noRd
 bridgestan_stanc_path <- function() .Call(wrap__bridgestan_stanc_path)
 
-#' Prepare BridgeStan sources and its macOS allocator before running make.
+#' Locate the BridgeStan source tree before running make.
 #' @noRd
 prepare_bridgestan_build <- function() .Call(wrap__prepare_bridgestan_build)
 
@@ -27,24 +27,6 @@ private_tbb_model <- function(lib_path) .Call(wrap__private_tbb_model, lib_path)
 #' loaded allocator (GitHub #36). Always TRUE off macOS.
 #' @noRd
 tbb_proxy_live_progress_safe <- function() .Call(wrap__tbb_proxy_live_progress_safe)
-
-#' Cache-hit companion to the compile-time patch. `compile_via_cache()` (R)
-#' returns a cached model without ever calling into Rust, so an upgrading user
-#' whose model is already cached would never re-run `ensure_safe_tbb_proxy` and
-#' would keep shipping the stale, unpatched dylib. This re-applies the patch,
-#' but ONLY when the BridgeStan source tree already exists on disk — it must
-#' never trigger the source download on a cache hit. macOS-cheap, idempotent,
-#' and a no-op elsewhere.
-#' @noRd
-ensure_tbb_proxy_patched <- function() .Call(wrap__ensure_tbb_proxy_patched)
-
-#' Expose the stock TBB function text and the nutpieR marker to R so a test can
-#' assert the bundled proxy header still matches one of them — a BridgeStan/TBB
-#' bump that broke the verbatim splice would then fail loudly instead of
-#' silently reverting macOS users to the unpatched proxy (GitHub #36). Returns
-#' `c(stock, marker)` on macOS, `character(0)` elsewhere.
-#' @noRd
-tbb_patch_strings <- function() .Call(wrap__tbb_patch_strings)
 
 #' @param handle An `ExternalPtr<BSHandle>` from `bs_open()`.
 #' @param num_draws Number of draws per chain after warmup.

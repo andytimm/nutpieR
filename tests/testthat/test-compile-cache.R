@@ -69,6 +69,52 @@ test_that("per-entry cache lock reclaims a stale lock", {
   expect_false(dir.exists(lock))
 })
 
+test_that("invalid BRIDGESTAN fails instead of downloading a fallback", {
+  withr::local_envvar(BRIDGESTAN = tempfile("missing-bridgestan-"))
+  expect_error(nutpieR:::prepare_bridgestan_build(), "BRIDGESTAN")
+  expect_error(nutpieR:::bs_version(), "BRIDGESTAN")
+})
+
+test_that("switching external BridgeStan trees or editing make/local invalidates cache", {
+  local_isolated_cache()
+  counter <- new.env(parent = emptyenv())
+  testthat::local_mocked_bindings(
+    compile_stan_model = make_compile_stub(counter),
+    private_tbb_model = identity,
+    .package = "nutpieR"
+  )
+  first <- withr::local_tempdir()
+  second <- withr::local_tempdir()
+  for (root in c(first, second)) {
+    dir.create(file.path(root, "src"))
+    dir.create(file.path(root, "stan/lib/stan_math/make"), recursive = TRUE)
+    file.create(file.path(root, c("Makefile", "src/bridgestan.cpp",
+                                  "stan/lib/stan_math/make/standalone")))
+    writeLines(c("#define BRIDGESTAN_MAJOR 2", "#define BRIDGESTAN_MINOR 9",
+                 "#define BRIDGESTAN_PATCH 0"), file.path(root, "src/version.hpp"))
+  }
+  compile <- function(root) {
+    withr::local_envvar(BRIDGESTAN = root)
+    nutpie_compile_model(code = "parameters { real x; }", verbose = 0L)$lib_path
+  }
+  path <- compile(first)
+  expect_false(identical(path, compile(second)))
+  expect_identical(path, compile(first))
+  expect_equal(counter$n, 2L)
+  dir.create(file.path(first, "make"))
+  local <- file.path(first, "make", "local")
+  writeLines("O=1", local)
+  changed <- compile(first)
+  expect_false(identical(path, changed))
+  writeLines("O=2", local)
+  expect_false(identical(changed, compile(first)))
+  expect_equal(counter$n, 4L)
+
+  writeLines(c("#define BRIDGESTAN_MAJOR 2", "#define BRIDGESTAN_MINOR 8",
+               "#define BRIDGESTAN_PATCH 0"), file.path(second, "src/version.hpp"))
+  expect_error(compile(second), "2[.]9[.]0")
+})
+
 test_that("cache_key folds in content, BridgeStan version, and flags", {
   v <- nutpieR:::bs_version()
   k_base <- nutpieR:::inline_cache_key("data {}", v, character(), character())

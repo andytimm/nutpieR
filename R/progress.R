@@ -83,7 +83,7 @@ gate_progress_for_tbb <- function(mode, safe = tbb_proxy_live_progress_safe()) {
   if (isTRUE(safe)) return(mode)
   cli::cli_abort(c(
     "An unpatched Stan {.pkg tbbmalloc_proxy} allocator is already loaded; sampling was stopped to avoid a garbage-collection crash (GitHub #36).",
-    "i" = "Restart R, then recompile with {.code cache = FALSE} to pick up the patch, or use {.code compile_args = \"TBB_LIBRARIES=tbb\"} to drop the proxy entirely."
+    "i" = "Restart R, then recompile the model with {.code cache = FALSE} to link core TBB only."
   ))
 }
 

@@ -63,7 +63,7 @@ fn bridgestan_version() -> String {
     bridgestan::VERSION.to_string()
 }
 
-/// Return the bundled stanc binary used by BridgeStan compilation.
+/// Return the stanc binary used by BridgeStan compilation.
 ///
 /// This is intentionally native rather than reconstructed in R: the source
 /// cache location is owned by the BridgeStan crate and can vary by platform.
@@ -73,7 +73,88 @@ fn bridgestan_stanc_path() -> String {
     or_throw(bridgestan_stanc_path_impl())
 }
 
-fn bridgestan_sources() -> Result<std::path::PathBuf> {
+fn external_bridgestan() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("BRIDGESTAN")?);
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if let (Ok(relative), Some(home)) = (path.strip_prefix("~"), dirs::home_dir()) {
+        return Some(home.join(relative));
+    }
+    Some(path)
+}
+
+fn source_version(header: &str) -> Option<(u32, u32, u32)> {
+    let component = |name| {
+        header.lines().find_map(|line| {
+            let mut tokens = line.split_whitespace();
+            if tokens.next()? == "#define" && tokens.next()? == name {
+                tokens.next()?.parse().ok()
+            } else {
+                None
+            }
+        })
+    };
+    Some((
+        component("BRIDGESTAN_MAJOR")?,
+        component("BRIDGESTAN_MINOR")?,
+        component("BRIDGESTAN_PATCH")?,
+    ))
+}
+
+fn bridgestan_sources() -> Result<PathBuf> {
+    let path = match external_bridgestan() {
+        Some(path) => path,
+        None => download_sources()?,
+    };
+    let root = path
+        .canonicalize()
+        .map_err(|e| r_err(format!("Invalid BRIDGESTAN path {}: {e}", path.display())))?;
+    // Rtools make does not accept Windows verbatim path prefixes.
+    #[cfg(windows)]
+    let root = {
+        let text = root.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else {
+            PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+        }
+    };
+    for file in [
+        "Makefile",
+        "src/bridgestan.cpp",
+        "stan/lib/stan_math/make/standalone",
+    ] {
+        if !root.join(file).is_file() {
+            return Err(r_err(format!(
+                "Invalid BRIDGESTAN directory {}: missing {file}",
+                root.display()
+            )));
+        }
+    }
+    let header = root.join("src/version.hpp");
+    let text = std::fs::read_to_string(&header).map_err(|e| {
+        r_err(format!(
+            "Cannot read BRIDGESTAN version at {}: {e}",
+            header.display()
+        ))
+    })?;
+    let (major, minor, patch) = source_version(&text).ok_or_else(|| {
+        r_err(format!(
+            "Invalid BRIDGESTAN version at {}",
+            header.display()
+        ))
+    })?;
+    if (major, minor, patch) < (2, 9, 0) {
+        return Err(r_err(format!(
+            "BRIDGESTAN requires BridgeStan >= 2.9.0; found {major}.{minor}.{patch} at {}",
+            root.display()
+        )));
+    }
+    Ok(root)
+}
+
+fn download_sources() -> Result<PathBuf> {
     let cache = dirs::home_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join(".bridgestan")
@@ -98,19 +179,18 @@ fn bridgestan_stanc_path_impl() -> Result<String> {
     let path = bs_path.join("bin").join(executable);
     if !path.is_file() {
         return Err(Error::Other(format!(
-            "BridgeStan's bundled stanc was not found at {}",
+            "BridgeStan's stanc was not found at {}",
             path.display()
         )));
     }
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// Prepare BridgeStan sources and its macOS allocator before running make.
+/// Return the canonical BridgeStan source directory for make.
 /// @noRd
 #[extendr]
 fn prepare_bridgestan_build() -> String {
     let bs_path = or_throw(bridgestan_sources());
-    ensure_safe_tbb_proxy(&bs_path, true);
     bs_path.to_string_lossy().into_owned()
 }
 
@@ -135,281 +215,7 @@ fn private_tbb_model_impl(lib_path: &std::path::Path) -> Result<PathBuf> {
     }
 }
 
-// --- Issue #36: keep Stan's fast tbbmalloc_proxy allocator, made safe --------
-//
-// On macOS, Stan links `libtbbmalloc_proxy` into every model `.so`; it installs
-// TBB as the process-wide malloc zone. libmalloc then calls TBB's zone `size()`
-// callback for every `free()` in the process to find the owning zone, and that
-// probe raw-reads the would-be block header just below the pointer. For a
-// foreign pointer at a VM region start (e.g. a large R vector allocated before
-// the model loaded) the read lands on an unmapped page and segfaults during R's
-// GC — the crashes on GitHub #36. Dropping the proxy fixes it but costs ~17% on
-// large, many-chain models. Instead we patch the proxy's zone callback to ask
-// the other registered zones first whenever the probe would cross below a page
-// boundary, and rebuild just the proxy dylib. The patched proxy also exports a
-// marker symbol so the R layer can confirm at runtime that the *loaded* proxy is
-// the safe one before sampling (see `tbb_proxy_live_progress_safe`).
-
-/// Sentinel string in the patched header; also the exported marker symbol name.
-#[cfg(target_os = "macos")]
-const TBB_PATCH_MARKER: &str = "nutpie_tbb_proxy_safe_probe";
-
-/// Exact stock `impl_malloc_usable_size` from tbb_2020.3
-/// `src/tbbmalloc/proxy_overload_osx.h`. Byte-stable across the BridgeStan
-/// versions we bundle; if it ever changes, the patch declines cleanly and
-/// private-TBB packaging rejects models requiring the unpatched proxy.
-#[cfg(target_os = "macos")]
-const TBB_STOCK_FN: &str = r#"/* note: impl_malloc_usable_size() is called for each free() call, so it must be fast */
-static size_t impl_malloc_usable_size(struct _malloc_zone_t *, const void *ptr)
-{
-    // malloc_usable_size() is used by macOS* to recognize which memory manager
-    // allocated the address, so our wrapper must not redirect to the original function.
-    return __TBB_malloc_safer_msize(const_cast<void*>(ptr), NULL);
-}"#;
-
-/// Replacement: an exported marker symbol plus a page-boundary-guarded callback.
-/// The guard is two integer compares on the hot path. How often the guarded
-/// slow path fires depends on the VM page size: on 16K-page Apple Silicon it is
-/// essentially never (~0.1%, only pointers hugging a page boundary via
-/// `headerMayCrossPage`); on 4K-page Intel it is ~75% of frees, because any
-/// pointer whose 16K slab floor sits below its 4K page trips `slabFloorBelowPage`.
-/// The slow path walks the other registered zones from `malloc_get_all_zones`.
-/// It must NOT shortcut via `malloc_default_zone()`: that returns libmalloc's
-/// virtual-default-zone wrapper, and the proxy registers its own zone as zone 0
-/// (the runtime default — see the system-zone unregister/re-register dance in
-/// proxy_overload_osx.h), so the wrapper's `size()` forwards straight back into
-/// this callback and recurses without bound.
-#[cfg(target_os = "macos")]
-const TBB_PATCHED_FN: &str = r#"/* nutpieR (GitHub #36): exported marker so the R layer can confirm at runtime,
-   via dlsym, that the loaded tbbmalloc_proxy carries the page-boundary-safe zone
-   size() probe below. A proxy loaded WITHOUT this symbol stops sampling
-   to avoid the GC-time segfault in __TBB_malloc_safer_msize. */
-extern "C" int nutpie_tbb_proxy_safe_probe = 1;
-
-/* note: impl_malloc_usable_size() is called for each free() call, so it must be fast */
-static size_t impl_malloc_usable_size(struct _malloc_zone_t *self, const void *ptr)
-{
-    // malloc_usable_size() is used by macOS* to recognize which memory manager
-    // allocated the address, so our wrapper must not redirect to the original function.
-    //
-    // Safety (nutpieR #36): __TBB_malloc_safer_msize decides whether a block is
-    // ours by dereferencing the would-be large-object header just below `ptr`
-    // (16 bytes) and the would-be slab header at alignDown(ptr, 16K). For a
-    // foreign pointer at the very start of a VM region (e.g. a libmalloc
-    // MALLOC_LARGE block allocated before this zone was installed), those
-    // addresses can lie on an unmapped page and the probe itself raises
-    // EXC_BAD_ACCESS. Only pointers whose probe addresses cross below a page
-    // boundary are at risk; for those, ask the other registered zones first --
-    // if one claims the pointer it is certainly not ours, and we must return 0
-    // without touching the (possibly unmapped) memory below it.
-    {
-        const uintptr_t p = (uintptr_t)ptr;
-        // vm_page_mask is a libsystem global (via <mach/mach.h>), initialized
-        // before user code runs -- a plain load, unlike a function-local
-        // runtime-init `static` which would cost a __cxa_guard atomic check on
-        // every free(). On 4K-page Intel this guard fires for ~75% of frees, so
-        // it is on a genuinely hot path.
-        bool headerMayCrossPage = (p & (uintptr_t)vm_page_mask) < 16;    /* sizeof(LargeObjectHdr) */
-        bool slabFloorBelowPage = (p & ~(uintptr_t)(16*1024 - 1)) < (p & ~(uintptr_t)vm_page_mask);
-        if (headerMayCrossPage || slabFloorBelowPage) {
-            // Walk the registered zones (skipping ourselves) and let the real
-            // owner claim the pointer. Do NOT shortcut by probing libmalloc's
-            // default-zone accessor: it returns the virtual-default-zone
-            // wrapper, and this zone IS the runtime default (zone 0, see the
-            // registration dance below), so the wrapper's size() would forward
-            // right back here and recurse. The zones array below holds only
-            // concrete zones, so `z != self` is a sufficient recursion guard.
-            // Do NOT cache the zone list in a static -- zones can register
-            // after this runs.
-            vm_address_t *zones = NULL;
-            unsigned count = 0;
-            if (KERN_SUCCESS == malloc_get_all_zones(mach_task_self(), NULL, &zones, &count)) {
-                for (unsigned i = 0; i < count; ++i) {
-                    malloc_zone_t *z = (malloc_zone_t*)zones[i];
-                    if (z && z != self && z->size(z, ptr) > 0)
-                        return 0;
-                }
-            }
-        }
-    }
-    return __TBB_malloc_safer_msize(const_cast<void*>(ptr), NULL);
-}"#;
-
-/// Splice the safe callback into the proxy source. Returns `None` if the stock
-/// function is not found verbatim (unfamiliar TBB version) so the caller can
-/// decline rather than corrupt the file.
-#[cfg(target_os = "macos")]
-fn patch_proxy_source(content: &str) -> Option<String> {
-    if !content.contains(TBB_STOCK_FN) {
-        return None;
-    }
-    Some(content.replacen(TBB_STOCK_FN, TBB_PATCHED_FN, 1))
-}
-
-/// Patch Stan's bundled tbbmalloc_proxy source and (optionally) force a rebuild
-/// of the proxy dylib. Idempotent and best-effort. Private-TBB packaging rejects
-/// an unpatched proxy; the runtime gate rejects unsafe proxies already loaded
-/// in the process. macOS-only.
-///
-/// `will_recompile` MUST be true only when a model compile immediately follows
-/// (the compile path), because purging the artifacts deletes
-/// `libtbbmalloc_proxy.dylib`, which every model `.so` hard-links via @rpath
-/// (`LC_LOAD_DYLIB`). The compile rebuilds it before linking, so that is safe.
-/// From the cache-hit path no compile follows, so we pass `false`: we still
-/// patch the header (so the *next* real compile produces the safe proxy) but
-/// never delete the dylib — deleting it would break the cached model that is
-/// about to be loaded. Private-TBB packaging rejects an unpatched proxy until
-/// a compile rebuilds it; the runtime gate also rejects unsafe loaded proxies.
-#[cfg(target_os = "macos")]
-fn ensure_safe_tbb_proxy(bs_path: &std::path::Path, will_recompile: bool) {
-    use std::fs;
-    // Opt out only on exactly "1", matching the sibling
-    // NUTPIER_DISABLE_COMPILE_CACHE convention (R/compile.R) and the documented
-    // `=1` in NEWS/help -- not on any arbitrary value.
-    if std::env::var("NUTPIER_NO_TBB_PROXY_PATCH").as_deref() == Ok("1") {
-        return;
-    }
-    let lib = bs_path
-        .join("stan")
-        .join("lib")
-        .join("stan_math")
-        .join("lib");
-    // Stan vendors TBB under lib/tbb_<version>/; the built objects and dylibs
-    // land in lib/tbb/.
-    let src_dir = match fs::read_dir(&lib) {
-        Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("tbb_"))
-                && p.join("src/tbbmalloc/proxy_overload_osx.h").exists()
-        }),
-        Err(_) => None,
-    };
-    let src_dir = match src_dir {
-        Some(d) => d,
-        None => return,
-    };
-    let header = src_dir
-        .join("src")
-        .join("tbbmalloc")
-        .join("proxy_overload_osx.h");
-    let content = match fs::read_to_string(&header) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let bin = lib.join("tbb");
-    if content.contains(TBB_PATCH_MARKER) {
-        // The header is already patched, but a marker in the *source* only proves
-        // the header was written -- not that the dylib was rebuilt from it. If a
-        // prior run patched the header but the artifact purge failed (or the
-        // session died between the write and the purge), the stale unpatched
-        // dylib keeps shipping and every future call would early-return here
-        // forever. Re-verify against the built dylib: if it exists but its bytes
-        // don't carry the marker symbol, purge the artifacts so the next model
-        // build rebuilds it (idempotent, cheap). Only when a recompile follows —
-        // purging deletes the dylib, and off the compile path nothing rebuilds it.
-        if will_recompile {
-            let dylib = bin.join("libtbbmalloc_proxy.dylib");
-            if let Ok(bytes) = fs::read(&dylib) {
-                if !contains_bytes(&bytes, TBB_PATCH_MARKER.as_bytes()) {
-                    purge_tbb_proxy_artifacts(&bin);
-                }
-            }
-        }
-        return;
-    }
-    let patched = match patch_proxy_source(&content) {
-        Some(p) => p,
-        None => {
-            rprintln!(
-                "nutpieR: bundled tbbmalloc_proxy source is not in the expected form; \
-                 leaving it unpatched. Models requiring this proxy will be rejected; \
-                 use compile_args = \"TBB_LIBRARIES=tbb\" to omit it (GitHub #36)."
-            );
-            return;
-        }
-    };
-    if fs::write(&header, patched).is_err() {
-        return;
-    }
-    // Force a rebuild of the proxy dylib from the patched source — but only when
-    // a compile follows to actually rebuild it. On the cache-hit path the header
-    // is now patched so the next real compile produces the safe proxy; deleting
-    // the dylib here would break the cached model about to be loaded.
-    if will_recompile {
-        purge_tbb_proxy_artifacts(&bin);
-    }
-}
-
-/// Force a rebuild of the proxy dylib from the (patched) source. In Stan's make
-/// graph (make/libraries) the `libtbbmalloc_proxy.dylib` target has NO recipe of
-/// its own — the dylib is produced only as a side effect of the `tbbmalloc.def`
-/// recipe, which re-runs only when that `.def` is missing. So removing just the
-/// dylib leaves make unable to rebuild it and the next model link fails. Remove
-/// the `.def` (the real trigger) plus the stale object and dylib; the next model
-/// build then recompiles proxy.cpp — the only TU that includes this header —
-/// from the patched source. The proxy dylib links with no export filter, so the
-/// marker symbol becomes dlsym-visible, and models resolve it via @rpath at load
-/// time, so even previously compiled models pick up the safe proxy in a fresh
-/// session. Idempotent and cheap.
-#[cfg(target_os = "macos")]
-fn purge_tbb_proxy_artifacts(bin: &std::path::Path) {
-    use std::fs;
-    let _ = fs::remove_file(bin.join("tbbmalloc.def"));
-    let _ = fs::remove_file(bin.join("proxy.o"));
-    let _ = fs::remove_file(bin.join("libtbbmalloc_proxy.dylib"));
-}
-
-/// Simple substring search over raw bytes (the marker symbol name appears in the
-/// dylib's symbol table).
-#[cfg(target_os = "macos")]
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return needle.is_empty();
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn ensure_safe_tbb_proxy(_bs_path: &std::path::Path, _will_recompile: bool) {}
-
-/// Cache-hit companion to the compile-time patch. `compile_via_cache()` (R)
-/// returns a cached model without ever calling into Rust, so an upgrading user
-/// whose model is already cached would never re-run `ensure_safe_tbb_proxy` and
-/// would keep shipping the stale, unpatched dylib. This re-applies the patch,
-/// but ONLY when the BridgeStan source tree already exists on disk — it must
-/// never trigger the source download on a cache hit. macOS-cheap, idempotent,
-/// and a no-op elsewhere.
-/// @noRd
-#[extendr]
-fn ensure_tbb_proxy_patched() {
-    #[cfg(target_os = "macos")]
-    {
-        // Same path the bridgestan crate resolves to (see the download guard in
-        // bridgestan_sources); only touch it if it already exists so we
-        // never kick off a network download from the cache-hit path.
-        if let Some(home) = dirs::home_dir() {
-            let bs_path = home
-                .join(".bridgestan")
-                .join(format!("bridgestan-{}", bridgestan::VERSION));
-            if bs_path.exists() {
-                // No compile follows a cache hit, so pass `false`: patch the
-                // header (the next real compile then builds the safe proxy) but
-                // never delete the proxy dylib the cached model links against.
-                ensure_safe_tbb_proxy(&bs_path, false);
-            }
-        }
-    }
-}
-
-/// Runtime companion to the compile-time patch: is the loaded allocator safe
-/// for sampling and R result assembly (which can trigger GC)?
-///
-/// Safe when no `tbbmalloc_proxy` is loaded in the process, or when the loaded
-/// one exports our marker symbol (i.e. it is the patched, page-safe build). The
-/// only unsafe case is a stale, unpatched proxy already loaded in this session —
-/// e.g. a model compiled before the patch and loaded in the same R session. The
-/// R layer stops sampling in that case, regardless of progress mode (#36).
+// Legacy models or other packages may already have loaded an unsafe proxy (#36).
 #[cfg(target_os = "macos")]
 mod tbb_gate {
     use std::os::raw::c_char;
@@ -459,24 +265,6 @@ fn tbb_proxy_live_progress_safe() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         true
-    }
-}
-
-/// Expose the stock TBB function text and the nutpieR marker to R so a test can
-/// assert the bundled proxy header still matches one of them — a BridgeStan/TBB
-/// bump that broke the verbatim splice would then fail loudly instead of
-/// silently reverting macOS users to the unpatched proxy (GitHub #36). Returns
-/// `c(stock, marker)` on macOS, `character(0)` elsewhere.
-/// @noRd
-#[extendr]
-fn tbb_patch_strings() -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    {
-        vec![TBB_STOCK_FN.to_string(), TBB_PATCH_MARKER.to_string()]
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Vec::new()
     }
 }
 
@@ -1633,8 +1421,6 @@ extendr_module! {
     fn prepare_bridgestan_build;
     fn private_tbb_model;
     fn tbb_proxy_live_progress_safe;
-    fn ensure_tbb_proxy_patched;
-    fn tbb_patch_strings;
     fn sample_stan;
     fn bs_open;
     fn density_kernel_bind;
@@ -1650,53 +1436,4 @@ extendr_module! {
     fn bs_param_unconstrain;
     fn bs_param_constrain;
     fn bs_param_constrain_block;
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::*;
-
-    // Guards the verbatim splice: patch_proxy_source() must still find and
-    // replace the stock function when it is embedded in surrounding text (#36).
-    #[test]
-    fn patch_proxy_source_splices_stock_into_surrounding_text() {
-        let fixture = format!(
-            "// preceding declarations\nstatic void impl_zone_destroy() {{}}\n\n{}\n\n// trailing declarations\n",
-            TBB_STOCK_FN
-        );
-        let patched = patch_proxy_source(&fixture).expect("stock function must be found verbatim");
-        assert!(
-            patched.contains(TBB_PATCH_MARKER),
-            "marker symbol spliced in"
-        );
-        assert!(
-            !patched.contains("malloc_default_zone"),
-            "must not probe the virtual default zone (forwards back into us and recurses)"
-        );
-        assert!(
-            patched.contains("malloc_get_all_zones"),
-            "registered-zone walk present"
-        );
-        assert!(patched.contains("// preceding declarations"));
-        assert!(patched.contains("// trailing declarations"));
-        // The stock body must no longer be present verbatim (it was replaced).
-        assert!(!patched.contains(TBB_STOCK_FN));
-    }
-
-    #[test]
-    fn patch_proxy_source_declines_unknown_source() {
-        assert!(patch_proxy_source("nothing familiar here").is_none());
-    }
-
-    #[test]
-    fn contains_bytes_finds_marker() {
-        assert!(contains_bytes(
-            b"xxnutpie_tbb_proxy_safe_probeyy",
-            TBB_PATCH_MARKER.as_bytes()
-        ));
-        assert!(!contains_bytes(
-            b"unrelated bytes",
-            TBB_PATCH_MARKER.as_bytes()
-        ));
-    }
 }

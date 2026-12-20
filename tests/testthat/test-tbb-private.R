@@ -20,22 +20,24 @@ test_that("macOS model links to private TBB and legacy paths resolve", {
   expect_true(any(grepl("path @loader_path (offset", load_commands, fixed = TRUE)))
   links <- list.files(dirname(model$lib_path),
                       pattern = "^n_[tmp][0-9a-f]+\\.dylib$", full.names = TRUE)
-  expect_gte(length(links), 3L)
+  expect_false(any(grepl("@rpath/n_[mp]", deps)))
+  expect_gte(length(links), 1L)
   expect_true(all(nzchar(Sys.readlink(links))))
   expect_true(all(file.exists(links)))
 })
 
-test_that("macOS proxy-free models keep private TBB without loading a proxy", {
+test_that("macOS forces core TBB even with conflicting compile arguments", {
   skip_on_os(c("windows", "linux", "solaris"))
   model <- nutpie_compile_model(
     code = "parameters { real x; } model { x ~ normal(0, 1); }",
-    cache = FALSE, compile_args = "TBB_LIBRARIES=tbb", verbose = 0L
+    cache = FALSE, compile_args = "TBB_LIBRARIES=tbb tbbmalloc tbbmalloc_proxy",
+    verbose = 0L
   )
   deps <- suppressWarnings(system2("otool", c("-L", shQuote(model$lib_path)),
                                    stdout = TRUE))
   expect_true(any(grepl("@rpath/n_t[0-9a-f]+\\.dylib", deps)))
   expect_false(any(grepl("@rpath/libtbb", deps, fixed = TRUE)))
-  expect_false(any(grepl("@rpath/n_p[0-9a-f]+\\.dylib", deps)))
+  expect_false(any(grepl("@rpath/n_[mp][0-9a-f]+\\.dylib", deps)))
   draws <- nutpie_sample(model, num_draws = 5L, num_warmup = 5L,
                          num_chains = 1L, refresh = 0L)
   expect_equal(dim(draws)[[1L]], 5L)
@@ -84,7 +86,7 @@ test_that("macOS private TBB rpath fits with a long home directory", {
   skip_on_os(c("windows", "linux", "solaris"))
   model <- nutpie_compile_model(
     code = "parameters { real x; } model { x ~ normal(0, 1); }",
-    cache = FALSE, compile_args = "TBB_LIBRARIES=tbb", verbose = 0L
+    cache = FALSE, verbose = 0L
   )
   raw <- sub("_nutpieR_private_[0-9a-f]+\\.so$", ".so", model$lib_path)
   dir <- tempfile("nutpieR-long-home-")

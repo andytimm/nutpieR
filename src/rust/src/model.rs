@@ -2,68 +2,34 @@ use nuts_rs::{CpuLogpFunc, CpuMath, CpuMathError, HasDims, Model};
 use rand::RngExt;
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
-/// Find the TBB DLL directory in the BridgeStan source tree and add it to PATH.
-/// Stan models compiled with STAN_THREADS=true need tbb.dll at load time.
-///
-/// Successful scans are cached for the rest of the process via `TBB_FOUND`;
-/// once a TBB directory has been added to `PATH`, subsequent `bs_open()`
-/// calls fast-path through a single atomic load.
-///
-/// Failed scans are NOT cached: the BridgeStan sources may not have been
-/// downloaded yet on the first call (e.g. a non-threaded model is opened
-/// before `nutpie_compile_model()` runs), so a later call must be free
-/// to retry. `SCAN_LOCK` serialises concurrent retries so the
-/// `set_var("PATH", ...)` write isn't racing.
+/// Resolve the selected backend without downloading sources when reopening a model.
+#[cfg(windows)]
 fn add_tbb_to_path() {
-    static TBB_FOUND: AtomicBool = AtomicBool::new(false);
-    static SCAN_LOCK: Mutex<()> = Mutex::new(());
-
-    if TBB_FOUND.load(Ordering::Acquire) {
-        return;
-    }
-    let _guard = SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if TBB_FOUND.load(Ordering::Acquire) {
-        return;
-    }
-
-    // Try USERPROFILE first (Windows), then HOME (Unix), then dirs::home_dir()
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok()
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir);
-
-    let Some(home) = home else { return };
-    // Search for any bridgestan-* directory (not hardcoded version)
-    let bs_base = home.join(".bridgestan");
-    let Ok(entries) = std::fs::read_dir(&bs_base) else {
+    use std::sync::Mutex;
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(root) = crate::external_bridgestan().or_else(|| {
+        Some(
+            dirs::home_dir()?
+                .join(".bridgestan")
+                .join(format!("bridgestan-{}", bridgestan::VERSION)),
+        )
+    }) else {
         return;
     };
-
-    for entry in entries.flatten() {
-        let tbb_dir = entry
-            .path()
-            .join("stan")
-            .join("lib")
-            .join("stan_math")
-            .join("lib")
-            .join("tbb");
-        if tbb_dir.exists() {
-            let current_path = std::env::var_os("PATH").unwrap_or_default();
-            let mut paths: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
-            if !paths.iter().any(|p| p == &tbb_dir) {
-                paths.insert(0, tbb_dir);
-                if let Ok(joined) = std::env::join_paths(paths) {
-                    std::env::set_var("PATH", joined);
-                }
-            }
-            TBB_FOUND.store(true, Ordering::Release);
-            return;
-        }
+    let dir = root.join("stan/lib/stan_math/lib/tbb");
+    if !dir.is_dir() {
+        return;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let paths =
+        std::iter::once(dir.clone()).chain(std::env::split_paths(&path).filter(|p| p != &dir));
+    if let Ok(joined) = std::env::join_paths(paths) {
+        std::env::set_var("PATH", joined);
     }
 }
 
@@ -93,6 +59,7 @@ pub struct BSHandle {
 
 impl BSHandle {
     pub fn open(lib_path: &Path, data_json: &str, seed: u32) -> anyhow::Result<Self> {
+        #[cfg(windows)]
         add_tbb_to_path();
         let lib = Arc::new(bridgestan::open_library(lib_path)?);
         let data = if data_json.is_empty() {
@@ -125,9 +92,7 @@ impl BSHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_tbb_to_path, expansion_fallbacks};
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use super::expansion_fallbacks;
 
     #[test]
     fn expansion_fallbacks_preserve_the_parameter_prefix_after_tp_failure() {
@@ -137,61 +102,6 @@ mod tests {
         );
         assert_eq!(expansion_fallbacks(true, false, 2, 5), vec![(false, 2)]);
         assert!(expansion_fallbacks(false, false, 2, 5).is_empty());
-    }
-
-    #[test]
-    fn add_tbb_to_path_uses_platform_path_separator() {
-        // This exercises the first successful scan path; if another test opens
-        // a model first, `TBB_FOUND` may already be set and this test should be
-        // moved into an isolated helper that can reset the cache.
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let home = std::env::temp_dir().join(format!("nutpier-tbb-path-{nonce}"));
-        let tbb_dir: PathBuf = home
-            .join(".bridgestan")
-            .join("bridgestan-test")
-            .join("stan")
-            .join("lib")
-            .join("stan_math")
-            .join("lib")
-            .join("tbb");
-        std::fs::create_dir_all(&tbb_dir).unwrap();
-
-        let old_home = std::env::var_os("HOME");
-        let old_userprofile = std::env::var_os("USERPROFILE");
-        let old_path = std::env::var_os("PATH");
-
-        std::env::set_var("HOME", &home);
-        std::env::remove_var("USERPROFILE");
-        std::env::set_var("PATH", std::env::join_paths(["/usr/bin", "/bin"]).unwrap());
-
-        add_tbb_to_path();
-
-        let joined = std::env::var_os("PATH").unwrap();
-        let paths: Vec<PathBuf> = std::env::split_paths(&joined).collect();
-        assert_eq!(paths.first(), Some(&tbb_dir));
-        assert!(paths
-            .iter()
-            .any(|p| p == PathBuf::from("/usr/bin").as_path()));
-        assert!(paths.iter().any(|p| p == PathBuf::from("/bin").as_path()));
-
-        if let Some(v) = old_home {
-            std::env::set_var("HOME", v);
-        } else {
-            std::env::remove_var("HOME");
-        }
-        if let Some(v) = old_userprofile {
-            std::env::set_var("USERPROFILE", v);
-        } else {
-            std::env::remove_var("USERPROFILE");
-        }
-        if let Some(v) = old_path {
-            std::env::set_var("PATH", v);
-        } else {
-            std::env::remove_var("PATH");
-        }
     }
 }
 

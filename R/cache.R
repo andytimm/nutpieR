@@ -304,6 +304,15 @@ dir_writable <- function(path) {
 }
 
 bs_version <- function() {
+  # Upstream snapshots can share a version number. Never reuse a model
+  # from another tree, compiler or local make configuration.
+  if (nzchar(Sys.getenv("BRIDGESTAN"))) {
+    root <- prepare_bridgestan_build()
+    stanc <- if (.Platform$OS.type == "windows") "bin/stanc.exe" else "bin/stanc"
+    files <- file.path(root, c("Makefile", "make/local", "src/version.hpp",
+                               "stan/src/stan/version.hpp", stanc))
+    return(list(root = root, inputs = tools::md5sum(files[file.exists(files)])))
+  }
   if (is.null(.cache_state$bs_version)) {
     .cache_state$bs_version <- bridgestan_version()
   }
@@ -403,9 +412,6 @@ cached_model <- function(entry, main_rel, display_source, verbose) {
     return(NULL)
   }
   if (verbose >= 1L) message("Using cached compiled model.")
-  # A cache hit skips the compile-time proxy check, so re-patch any stale
-  # tbbmalloc_proxy for an upgrading user whose model is already cached.
-  ensure_tbb_proxy_patched()
   # Marker mtime is the LRU timestamp for pruning.
   Sys.setFileTime(ok, Sys.time())
   nutpie_model(
