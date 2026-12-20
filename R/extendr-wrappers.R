@@ -1,4 +1,4 @@
-#' Return the linked BridgeStan crate version, e.g. "2.8.0". Used by the
+#' Return the linked BridgeStan crate version, e.g. "2.9.0". Used by the
 
 # nolint start
 
@@ -14,17 +14,12 @@ bridgestan_version <- function() .Call(wrap__bridgestan_version)
 #' @noRd
 bridgestan_stanc_path <- function() .Call(wrap__bridgestan_stanc_path)
 
-#' Compile a Stan model to a shared library using BridgeStan.
-#' Downloads BridgeStan sources if needed (first call is slow).
-#' @param stan_file Path to the .stan file.
-#' @param stanc_args Character vector of extra arguments for stanc compiler.
-#' @param compile_args Character vector of extra arguments for make.
-#' @return Path to the compiled shared library.
+#' Locate the BridgeStan source tree before running make.
 #' @noRd
-compile_stan_model <- function(stan_file, stanc_args, compile_args) .Call(wrap__compile_stan_model, stan_file, stanc_args, compile_args)
+prepare_bridgestan_build <- function() .Call(wrap__prepare_bridgestan_build)
 
-#' Resolve a macOS Stan model to a copy linked against nutpieR's private TBB.
-#' No-op on other platforms or for an already-private model.
+#' Isolate Stan model TBB dependencies in a shared, content-addressed macOS bundle.
+#' Also migrates models from the existing compile cache without modifying them.
 #' @noRd
 private_tbb_model <- function(lib_path) .Call(wrap__private_tbb_model, lib_path)
 
@@ -32,24 +27,6 @@ private_tbb_model <- function(lib_path) .Call(wrap__private_tbb_model, lib_path)
 #' loaded allocator (GitHub #36). Always TRUE off macOS.
 #' @noRd
 tbb_proxy_live_progress_safe <- function() .Call(wrap__tbb_proxy_live_progress_safe)
-
-#' Cache-hit companion to the compile-time patch. `compile_via_cache()` (R)
-#' returns a cached model without ever calling into Rust, so an upgrading user
-#' whose model is already cached would never re-run `ensure_safe_tbb_proxy` and
-#' would keep shipping the stale, unpatched dylib. This re-applies the patch,
-#' but ONLY when the BridgeStan source tree already exists on disk — it must
-#' never trigger the ~235 MB download on a cache hit. macOS-cheap, idempotent,
-#' and a no-op elsewhere.
-#' @noRd
-ensure_tbb_proxy_patched <- function() .Call(wrap__ensure_tbb_proxy_patched)
-
-#' Expose the stock TBB function text and the nutpieR marker to R so a test can
-#' assert the bundled proxy header still matches one of them — a BridgeStan/TBB
-#' bump that broke the verbatim splice would then fail loudly instead of
-#' silently reverting macOS users to the unpatched proxy (GitHub #36). Returns
-#' `c(stock, marker)` on macOS, `character(0)` elsewhere.
-#' @noRd
-tbb_patch_strings <- function() .Call(wrap__tbb_patch_strings)
 
 #' @param handle An `ExternalPtr<BSHandle>` from `bs_open()`.
 #' @param num_draws Number of draws per chain after warmup.
@@ -95,10 +72,12 @@ tbb_patch_strings <- function() .Call(wrap__tbb_patch_strings)
 #'   `divergent_draws`). When supplied, the built-in per-chain text log is
 #'   suppressed; errors raised by the closure are warned once and further calls
 #'   suppressed for the run.
+#' @param walnuts NULL for ordinary NUTS, or a JSON string of experimental
+#'   WALNUTS options validated again at the Rust boundary.
 #' @return A named list with draws matrix, num_warmup, num_chains, diagnostics,
 #'   sampler_config (JSON), and optionally warmup_draws and warmup_diagnostics.
 #' @noRd
-sample_stan <- function(handle, num_draws, num_warmup, num_chains, seed, init_positions, jitter, save_warmup, num_cores, store_divergences, store_mass_matrix, store_unconstrained, store_gradient, adaptation, max_treedepth, mindepth, target_accept, max_energy_error, extra_doublings, mass_matrix_gamma, eigval_cutoff, keep_indices, include_tp, include_gq, progress_callback, kernel = NULL) .Call(wrap__sample_stan, handle, num_draws, num_warmup, num_chains, seed, init_positions, jitter, save_warmup, num_cores, store_divergences, store_mass_matrix, store_unconstrained, store_gradient, adaptation, max_treedepth, mindepth, target_accept, max_energy_error, extra_doublings, mass_matrix_gamma, eigval_cutoff, keep_indices, include_tp, include_gq, progress_callback, kernel)
+sample_stan <- function(handle, num_draws, num_warmup, num_chains, seed, init_positions, jitter, save_warmup, num_cores, store_divergences, store_mass_matrix, store_unconstrained, store_gradient, adaptation, max_treedepth, mindepth, target_accept, max_energy_error, extra_doublings, mass_matrix_gamma, eigval_cutoff, keep_indices, include_tp, include_gq, progress_callback, kernel = NULL, walnuts = NULL) .Call(wrap__sample_stan, handle, num_draws, num_warmup, num_chains, seed, init_positions, jitter, save_warmup, num_cores, store_divergences, store_mass_matrix, store_unconstrained, store_gradient, adaptation, max_treedepth, mindepth, target_accept, max_energy_error, extra_doublings, mass_matrix_gamma, eigval_cutoff, keep_indices, include_tp, include_gq, progress_callback, kernel, walnuts)
 
 #' Open a BridgeStan model and return an `ExternalPtr<BSHandle>` that caches
 #' parameter-name metadata. The handle may be used by any of the `bs_*`
@@ -114,13 +93,13 @@ density_kernel_bind <- function(handle, library, data_json) .Call(wrap__density_
 #' @noRd
 density_kernel_evaluate <- function(handle, points) .Call(wrap__density_kernel_evaluate, handle, points)
 
-#' Internal reference-only pilot. No kernel handle is accepted here.
-#' @noRd
-bs_reference_pilot <- function(handle, num_points, seed) .Call(wrap__bs_reference_pilot, handle, num_points, seed)
-
 #' Reference evaluation with propto=true and jacobian=true.
 #' @noRd
 bs_evaluate <- function(handle, points) .Call(wrap__bs_evaluate, handle, points)
+
+#' Internal reference-only pilot. No kernel handle is accepted here.
+#' @noRd
+bs_reference_pilot <- function(handle, num_points, seed) .Call(wrap__bs_reference_pilot, handle, num_points, seed)
 
 #' Block-level parameter names (no transformed parameters / generated
 #' quantities), dot-indexed. Length equals `bs_ndim_block()`.
@@ -150,6 +129,10 @@ bs_ndim_unc <- function(handle) .Call(wrap__bs_ndim_unc, handle)
 #' Number of block-level constrained parameters (no TP, no GQ).
 #' @noRd
 bs_ndim_block <- function(handle) .Call(wrap__bs_ndim_block, handle)
+
+#' Initialize an unconstrained position from JSON, randomizing missing parameters.
+#' @noRd
+bs_param_initialize <- function(handle, json, seed, radius) .Call(wrap__bs_param_initialize, handle, json, seed, radius)
 
 #' Map a flat block-level constrained vector (length `bs_ndim_block()`,
 #' BridgeStan column-major / last-index-major order) to the unconstrained

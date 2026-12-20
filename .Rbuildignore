@@ -3,6 +3,8 @@
 ^LICENSE\.md$
 ^\.github$
 ^CLAUDE\.md$
+^AGENTS\.md$
+^src/rust/patches/README\.md$
 ^MAINTENANCE-HANDOFF\.md$
 ^\.claude$
 ^ai_context$

@@ -4,7 +4,6 @@
 #![cfg(target_os = "macos")]
 
 use sha2::{Digest, Sha256};
-use std::ffi::CStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,23 +11,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static PUBLISH: Mutex<()> = Mutex::new(());
-const LIBRARIES: [&str; 3] = [
-    "libtbb.dylib",
-    "libtbbmalloc.dylib",
-    "libtbbmalloc_proxy.dylib",
-];
-const FORMAT: &[u8] = b"nutpieR-private-tbb-v3\0";
-fn private_name(name: &str, version: &str) -> String {
-    let kind = match name {
-        "libtbb.dylib" => "t",
-        "libtbbmalloc.dylib" => "m",
-        _ => "p",
-    };
-    format!("n_{kind}{}.dylib", &version[..16])
-}
-fn private_dep(name: &str, version: &str) -> String {
-    format!("@rpath/{}", private_name(name, version))
-}
+const CORE: &str = "libtbb.dylib";
+const FORMAT: &[u8] = b"nutpieR-private-tbb-v4\0";
 
 fn run(program: &str, args: &[&std::ffi::OsStr]) -> std::result::Result<String, String> {
     let output = Command::new(program)
@@ -142,30 +126,13 @@ fn ensure_adjacent_link(link: &Path, target: &Path) -> std::result::Result<(), S
     }
 }
 
-fn tbb_name(dep: &str) -> Option<&'static str> {
-    LIBRARIES
-        .iter()
-        .copied()
-        .find(|name| dep.ends_with(&format!("/{name}")))
-}
-fn loaded_proxy_conflict(target: &Path) -> std::result::Result<(), String> {
-    // dyld interns dylibs by install name. A second independently loaded malloc
-    // proxy can register another global malloc zone; refuse before loading it.
-    #[allow(deprecated)]
-    unsafe {
-        for i in 0..libc::_dyld_image_count() {
-            let p = libc::_dyld_get_image_name(i);
-            if p.is_null() {
-                continue;
-            }
-            let name = CStr::from_ptr(p).to_string_lossy();
-            if (name.contains("libtbbmalloc_proxy.dylib") || name.contains("/n_p"))
-                && fs::canonicalize(Path::new(name.as_ref()))
-                    .unwrap_or_else(|_| PathBuf::from(name.as_ref()))
-                    != fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
-            {
-                return Err(format!("another TBB malloc proxy is already loaded ({}); restart R before loading this model", name));
-            }
+fn check_dependencies(deps: &[String]) -> Result<(), String> {
+    for dep in deps {
+        let name = dep.rsplit('/').next().unwrap_or(dep);
+        if (name.starts_with("libtbb") && name != CORE)
+            || (name.starts_with("n_p") || name.starts_with("n_m")) && name.ends_with(".dylib")
+        {
+            return Err(format!("unsupported Stan TBB dependency {dep}; recompile the original Stan source with nutpie_compile_model() before sampling"));
         }
     }
     Ok(())
@@ -178,6 +145,8 @@ pub(crate) fn package(model: &Path) -> std::result::Result<PathBuf, String> {
     if !model.is_file() {
         return Err(format!("model library not found: {}", model.display()));
     }
+    let deps = dependencies(model)?;
+    check_dependencies(&deps)?;
     // Never reinterpret an already-private artifact as source (its dependency
     // paths and possibly its original Stan rpath are no longer authoritative).
     if model
@@ -185,8 +154,7 @@ pub(crate) fn package(model: &Path) -> std::result::Result<PathBuf, String> {
         .and_then(|n| n.to_str())
         .is_some_and(|s| s.contains("_nutpieR_private_"))
     {
-        let deps = dependencies(model)?;
-        if deps.iter().any(|d| d.starts_with("@rpath/libtbb")) {
+        if deps.iter().any(|d| d.ends_with(CORE)) {
             return Err(format!(
                 "private TBB model still has public dependencies: {}; recompile the model",
                 model.display()
@@ -195,10 +163,7 @@ pub(crate) fn package(model: &Path) -> std::result::Result<PathBuf, String> {
         let private_deps: Vec<_> = deps
             .iter()
             .filter_map(|dep| dep.strip_prefix("@rpath/n_"))
-            .filter(|suffix| {
-                suffix.ends_with(".dylib")
-                    && matches!(suffix.as_bytes().first(), Some(b't' | b'm' | b'p'))
-            })
+            .filter(|suffix| suffix.ends_with(".dylib") && suffix.starts_with('t'))
             .collect();
         if !private_deps.is_empty() {
             // v2 artifacts carry the absolute shared-bundle rpath; v3 keeps
@@ -236,124 +201,58 @@ pub(crate) fn package(model: &Path) -> std::result::Result<PathBuf, String> {
                         file.display()
                     ));
                 }
-                if suffix.starts_with('p') {
-                    loaded_proxy_conflict(&file)?;
-                }
             }
         }
         return Ok(model.to_path_buf());
     }
-    let deps = dependencies(model)?;
-    // Do not silently skip isolation if a future Stan build changes TBB's
-    // dylib name. An unknown TBB dependency could recreate the dyld collision.
-    if let Some(dep) = deps.iter().find(|dep| {
-        dep.rsplit('/')
-            .next()
-            .is_some_and(|name| name.starts_with("libtbb") && name.ends_with(".dylib"))
-            && tbb_name(dep).is_none()
-    }) {
-        return Err(format!(
-            "unsupported Stan TBB dependency {dep} in {}; update nutpieR's private TBB linker",
-            model.display()
-        ));
-    }
-    let tbb_deps: Vec<_> = deps
-        .iter()
-        .filter_map(|d| tbb_name(d).map(|name| (d, name)))
-        .collect();
-    if tbb_deps.is_empty() {
+    let Some(dep) = deps.iter().find(|d| d.ends_with("/libtbb.dylib")) else {
         return Ok(model.to_path_buf());
-    }
-    let bases = rpaths(model)?;
-    // Follow the actual model load commands and TBB-to-TBB dependencies. A
-    // TBB_LIBRARIES=tbb build has no allocator proxy; it must not require or
-    // load one, even when the user explicitly disabled the proxy source patch.
-    let mut selected: Vec<&str> = tbb_deps.iter().map(|(_, name)| *name).collect();
-    selected.sort_unstable();
-    selected.dedup();
-    let mut sources = Vec::new();
-    let mut i = 0;
-    while i < selected.len() {
-        let name = selected[i];
-        // Resolve @rpath using this model's search paths rather than today's
-        // BridgeStan installation, which may differ from the original build.
-        let src = bases
-            .iter()
-            .filter_map(|base| {
-                let base = base.replace("@loader_path", &model.parent()?.to_string_lossy());
-                let path = Path::new(&base).join(name);
-                path.is_file().then_some(path)
-            })
-            .next()
-            .ok_or_else(|| {
-                format!(
-                    "cannot find required {name} in model rpaths ({}); recompile the model",
-                    model.display()
-                )
-            })?;
-        for dependency in dependencies(&src)? {
-            if let Some(required) = tbb_name(&dependency) {
-                if !selected.contains(&required) {
-                    selected.push(required);
-                }
-            }
-        }
-        sources.push(src);
-        i += 1;
-    }
+    };
+    let model_dir = model
+        .parent()
+        .ok_or("model library has no parent directory")?;
+    // Resolve the original rpath, not the current BridgeStan installation.
+    let (old_rpath, src) = rpaths(model)?
+        .into_iter()
+        .find_map(|base| {
+            let expanded = base.replace("@loader_path", &model_dir.to_string_lossy());
+            let path = Path::new(&expanded).join(CORE);
+            path.is_file().then_some((base, path))
+        })
+        .ok_or_else(|| {
+            format!(
+                "cannot find {CORE} in model rpaths ({}); recompile the model",
+                model.display()
+            )
+        })?;
+    check_dependencies(&dependencies(&src)?)?;
+    let bytes = fs::read(&src).map_err(|e| format!("{}: {e}", src.display()))?;
     let mut hash = Sha256::new();
     hash.update(FORMAT);
-    let mut contents = Vec::new();
-    for src in &sources {
-        let bytes = fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
-        hash.update(src.file_name().unwrap().as_encoded_bytes());
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
-        contents.push(bytes);
-    }
+    hash.update(&bytes);
     let version = hex(&hash.finalize())[..24].to_string();
-    if let Some(index) = selected.iter().position(|name| *name == LIBRARIES[2]) {
-        if !contents[index]
-            .windows(super::TBB_PATCH_MARKER.len())
-            .any(|b| b == super::TBB_PATCH_MARKER.as_bytes())
-        {
-            return Err(format!("unsafe TBB malloc proxy at {}; recompile with cache = FALSE after patching BridgeStan's TBB source (unset NUTPIER_NO_TBB_PROXY_PATCH)", sources[index].display()));
-        }
-    }
+    let private_file = format!("n_t{}.dylib", &version[..16]);
+    let id = format!("@rpath/{private_file}");
     let home = dirs::home_dir().ok_or("cannot locate home directory for private TBB bundle")?;
     let root = home.join(".cache/nutpieR/tbb");
     let bundle = root.join(&version);
-    if selected.contains(&LIBRARIES[2]) {
-        loaded_proxy_conflict(&bundle.join(private_name(LIBRARIES[2], &version)))?;
-    }
     fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     if !bundle.is_dir() {
         let staging = temp_near(&bundle);
         let result = (|| {
             fs::create_dir(&staging).map_err(|e| e.to_string())?;
-            for (index, (name, bytes)) in selected.iter().zip(contents.iter()).enumerate() {
-                let file = staging.join(private_name(name, &version));
-                fs::write(&file, bytes).map_err(|e| e.to_string())?;
-                // Preserve executable mode when copying signed Mach-O images.
-                fs::set_permissions(
-                    &file,
-                    fs::metadata(&sources[index])
-                        .map_err(|e| e.to_string())?
-                        .permissions(),
-                )
-                .map_err(|e| e.to_string())?;
-                let id = private_dep(name, &version);
-                run(
-                    "install_name_tool",
-                    &[strarg("-id"), strarg(&id), file.as_os_str()],
-                )?;
-                for dep in dependencies(&file)? {
-                    if let Some(target) = tbb_name(&dep) {
-                        change(&file, &dep, Path::new(&private_dep(target, &version)))?;
-                    }
-                }
-                sign(&file)?;
-            }
+            let file = staging.join(&private_file);
+            fs::write(&file, &bytes).map_err(|e| e.to_string())?;
+            fs::set_permissions(
+                &file,
+                fs::metadata(&src).map_err(|e| e.to_string())?.permissions(),
+            )
+            .map_err(|e| e.to_string())?;
+            run(
+                "install_name_tool",
+                &[strarg("-id"), strarg(&id), file.as_os_str()],
+            )?;
+            sign(&file)?;
             Ok::<_, String>(())
         })();
         if let Err(e) = result {
@@ -368,22 +267,16 @@ pub(crate) fn package(model: &Path) -> std::result::Result<PathBuf, String> {
             }
         }
     }
-    let model_dir = model
-        .parent()
-        .ok_or("model library has no parent directory")?;
-    for name in &selected {
-        let private_file = private_name(name, &version);
-        let target = bundle.join(&private_file);
-        if !target.is_file() {
-            return Err(format!(
+    let target = bundle.join(&private_file);
+    if !target.is_file() {
+        return Err(format!(
                 "incomplete private TBB bundle: {}; remove this bundle directory after other jobs finish, then retry",
                 bundle.display()
             ));
-        }
-        // Keep the model's rpath short regardless of the user's HOME length.
-        // The versioned install IDs and shared target still deduplicate TBB.
-        ensure_adjacent_link(&model_dir.join(private_file), &target)?;
     }
+    // Keep the model's rpath short regardless of the user's HOME length.
+    // The versioned install IDs and shared target still deduplicate TBB.
+    ensure_adjacent_link(&model_dir.join(private_file), &target)?;
     let model_bytes = fs::read(model).map_err(|e| e.to_string())?;
     let mut model_hash = Sha256::new();
     model_hash.update(FORMAT);
@@ -406,30 +299,16 @@ pub(crate) fn package(model: &Path) -> std::result::Result<PathBuf, String> {
             // Drop the original Stan rpath so public TBB is never in dyld's
             // search path. Replacing (rather than adding) also frees Mach-O
             // header space for renamed dependency load commands.
-            let old_rpath = bases
-                .iter()
-                .find(|base| {
-                    let expanded = base.replace(
-                        "@loader_path",
-                        &model.parent().unwrap_or(Path::new("")).to_string_lossy(),
-                    );
-                    selected
-                        .iter()
-                        .all(|name| Path::new(&expanded).join(name).is_file())
-                })
-                .ok_or("cannot locate original Stan TBB rpath")?;
             run(
                 "install_name_tool",
                 &[
                     strarg("-rpath"),
-                    strarg(old_rpath),
+                    strarg(&old_rpath),
                     strarg("@loader_path"),
                     staging.as_os_str(),
                 ],
             )?;
-            for (dep, name) in &tbb_deps {
-                change(&staging, dep, Path::new(&private_dep(name, &version)))?;
-            }
+            change(&staging, dep, Path::new(&id))?;
             // Distinguish the derived image from its still-valid raw sibling.
             // Changing a long original absolute ID to a short private ID also
             // frees header space on model builds without -headerpad.

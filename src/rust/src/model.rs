@@ -1,70 +1,35 @@
 use nuts_rs::{CpuLogpFunc, CpuMath, CpuMathError, HasDims, Model};
 use rand::RngExt;
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
-/// Find the TBB DLL directory in the BridgeStan source tree and add it to PATH.
-/// Stan models compiled with STAN_THREADS=true need tbb.dll at load time.
-///
-/// Successful scans are cached for the rest of the process via `TBB_FOUND`;
-/// once a TBB directory has been added to `PATH`, subsequent `bs_open()`
-/// calls fast-path through a single atomic load.
-///
-/// Failed scans are NOT cached: the BridgeStan sources may not have been
-/// downloaded yet on the first call (e.g. a non-threaded model is opened
-/// before `nutpie_compile_model()` runs), so a later call must be free
-/// to retry. `SCAN_LOCK` serialises concurrent retries so the
-/// `set_var("PATH", ...)` write isn't racing.
+/// Resolve the selected backend without downloading sources when reopening a model.
+#[cfg(windows)]
 fn add_tbb_to_path() {
-    static TBB_FOUND: AtomicBool = AtomicBool::new(false);
-    static SCAN_LOCK: Mutex<()> = Mutex::new(());
-
-    if TBB_FOUND.load(Ordering::Acquire) {
-        return;
-    }
-    let _guard = SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if TBB_FOUND.load(Ordering::Acquire) {
-        return;
-    }
-
-    // Try USERPROFILE first (Windows), then HOME (Unix), then dirs::home_dir()
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok()
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir);
-
-    let Some(home) = home else { return };
-    // Search for any bridgestan-* directory (not hardcoded version)
-    let bs_base = home.join(".bridgestan");
-    let Ok(entries) = std::fs::read_dir(&bs_base) else {
+    use std::sync::Mutex;
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(root) = crate::external_bridgestan().or_else(|| {
+        Some(
+            dirs::home_dir()?
+                .join(".bridgestan")
+                .join(format!("bridgestan-{}", bridgestan::VERSION)),
+        )
+    }) else {
         return;
     };
-
-    for entry in entries.flatten() {
-        let tbb_dir = entry
-            .path()
-            .join("stan")
-            .join("lib")
-            .join("stan_math")
-            .join("lib")
-            .join("tbb");
-        if tbb_dir.exists() {
-            let current_path = std::env::var_os("PATH").unwrap_or_default();
-            let mut paths: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
-            if !paths.iter().any(|p| p == &tbb_dir) {
-                paths.insert(0, tbb_dir);
-                if let Ok(joined) = std::env::join_paths(paths) {
-                    std::env::set_var("PATH", joined);
-                }
-            }
-            TBB_FOUND.store(true, Ordering::Release);
-            return;
-        }
+    let dir = root.join("stan/lib/stan_math/lib/tbb");
+    if !dir.is_dir() {
+        return;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let paths =
+        std::iter::once(dir.clone()).chain(std::env::split_paths(&path).filter(|p| p != &dir));
+    if let Ok(joined) = std::env::join_paths(paths) {
+        std::env::set_var("PATH", joined);
     }
 }
 
@@ -94,6 +59,7 @@ pub struct BSHandle {
 
 impl BSHandle {
     pub fn open(lib_path: &Path, data_json: &str, seed: u32) -> anyhow::Result<Self> {
+        #[cfg(windows)]
         add_tbb_to_path();
         let lib = Arc::new(bridgestan::open_library(lib_path)?);
         let data = if data_json.is_empty() {
@@ -126,9 +92,7 @@ impl BSHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_tbb_to_path, expansion_fallbacks};
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use super::expansion_fallbacks;
 
     #[test]
     fn expansion_fallbacks_preserve_the_parameter_prefix_after_tp_failure() {
@@ -138,61 +102,6 @@ mod tests {
         );
         assert_eq!(expansion_fallbacks(true, false, 2, 5), vec![(false, 2)]);
         assert!(expansion_fallbacks(false, false, 2, 5).is_empty());
-    }
-
-    #[test]
-    fn add_tbb_to_path_uses_platform_path_separator() {
-        // This exercises the first successful scan path; if another test opens
-        // a model first, `TBB_FOUND` may already be set and this test should be
-        // moved into an isolated helper that can reset the cache.
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let home = std::env::temp_dir().join(format!("nutpier-tbb-path-{nonce}"));
-        let tbb_dir: PathBuf = home
-            .join(".bridgestan")
-            .join("bridgestan-test")
-            .join("stan")
-            .join("lib")
-            .join("stan_math")
-            .join("lib")
-            .join("tbb");
-        std::fs::create_dir_all(&tbb_dir).unwrap();
-
-        let old_home = std::env::var_os("HOME");
-        let old_userprofile = std::env::var_os("USERPROFILE");
-        let old_path = std::env::var_os("PATH");
-
-        std::env::set_var("HOME", &home);
-        std::env::remove_var("USERPROFILE");
-        std::env::set_var("PATH", std::env::join_paths(["/usr/bin", "/bin"]).unwrap());
-
-        add_tbb_to_path();
-
-        let joined = std::env::var_os("PATH").unwrap();
-        let paths: Vec<PathBuf> = std::env::split_paths(&joined).collect();
-        assert_eq!(paths.first(), Some(&tbb_dir));
-        assert!(paths
-            .iter()
-            .any(|p| p == PathBuf::from("/usr/bin").as_path()));
-        assert!(paths.iter().any(|p| p == PathBuf::from("/bin").as_path()));
-
-        if let Some(v) = old_home {
-            std::env::set_var("HOME", v);
-        } else {
-            std::env::remove_var("HOME");
-        }
-        if let Some(v) = old_userprofile {
-            std::env::set_var("USERPROFILE", v);
-        } else {
-            std::env::remove_var("USERPROFILE");
-        }
-        if let Some(v) = old_path {
-            std::env::set_var("PATH", v);
-        } else {
-            std::env::remove_var("PATH");
-        }
     }
 }
 
@@ -219,26 +128,6 @@ impl nuts_rs::LogpError for StanLogpError {
 
 // --- StanModel: factory for per-chain instances ---
 
-// Per-chain "init slot index" set by Model::math() on the worker thread that
-// owns the chain. nuts-rs spawns one scoped task per chain; that task calls
-// math() once and then init_position() (up to 500 times) on the same thread,
-// so the thread-local is stable across the retry loop. Rayon workers are
-// reused across chains, and each new chain's first math() call overwrites
-// the value before init_position runs.
-//
-// IMPORTANT: this index is *not* the nuts-rs chain_id used to label output
-// chains. nuts-rs also calls Model::math() once on the controller thread
-// (sampler.rs `Sampler::new`) to build the trace template before spawning
-// chains, which consumes one counter value, and rayon's spawn_fifo does not
-// guarantee the order in which spawned tasks reach math(). The R-side public
-// API therefore documents per-chain init assignment as "unspecified order":
-// callers get N distinct starts distributed across chains, but should not
-// rely on slot N landing on output chain N. Threading actual chain_id through
-// would require a change to the upstream nuts-rs Model trait.
-thread_local! {
-    static MY_CHAIN_ID: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
 pub struct StanModel {
     kernel: Option<Arc<crate::density_kernel::BoundDensityKernel>>,
     pub run_state: Option<Arc<crate::density_kernel::RunState>>,
@@ -257,9 +146,8 @@ pub struct StanModel {
     /// If true, apply ±0.5 uniform jitter around the provided position.
     /// If false, chains start exactly at the provided position.
     jitter: bool,
-    /// Assigns a unique chain id (0..num_chains) on each `math()` call.
-    chain_counter: AtomicUsize,
-    /// Count of draws where param_constrain failed (GQ filled with NaN).
+    /// Count of failed initial constrained-output expansions. Unavailable output
+    /// suffixes (or the whole output if all retries fail) are filled with NaN.
     expand_errors: Arc<AtomicUsize>,
 }
 
@@ -279,7 +167,6 @@ impl StanModel {
             constrained_param_names: handle.full_names.clone(),
             init_positions: None,
             jitter: false,
-            chain_counter: AtomicUsize::new(0),
             expand_errors: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -378,31 +265,10 @@ impl StanModel {
     }
 }
 
-impl Drop for StanModel {
-    fn drop(&mut self) {
-        // Scoped Maths borrow this model and end before it is destroyed.
-        // This notification does not join; the host still owns and joins the sampler.
-        if let Some(state) = &self.run_state {
-            state.complete();
-        }
-    }
-}
-
 impl Model for StanModel {
-    type Math<'model> = CpuMath<StanDensity<'model>>;
+    type Math = CpuMath<StanDensity>;
 
-    fn math<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> anyhow::Result<Self::Math<'_>> {
-        // Claim a chain id for this worker thread. See MY_CHAIN_ID doc comment.
-        let chain_id = self.chain_counter.fetch_add(1, Ordering::SeqCst);
-        let worker_guard = if chain_id == 0 {
-            None
-        } else {
-            self.run_state
-                .as_ref()
-                .map(|state| crate::density_kernel::WorkerGuard(state.clone()))
-        };
-        MY_CHAIN_ID.with(|c| c.set(Some(chain_id)));
-
+    fn math<R: rand::Rng + ?Sized>(self: Arc<Self>, rng: &mut R) -> anyhow::Result<Self::Math> {
         let kernel_workspace = match &self.kernel {
             Some(kernel) => match kernel.workspace() {
                 Ok(workspace) => Some(workspace),
@@ -415,30 +281,40 @@ impl Model for StanModel {
             },
             None => None,
         };
-        let bs_rng = self.inner.new_rng(rng.next_u32()).map_err(|error| {
-            if let Some(state) = &self.run_state {
-                state.fail(&error);
-            }
-            error
-        })?;
+        let bs_rng = bridgestan::Rng::new(self.inner.clone_library_ref(), rng.next_u32())
+            .inspect_err(|error| {
+                if let Some(state) = &self.run_state {
+                    state.fail(error);
+                }
+            })?;
         Ok(CpuMath::new(StanDensity {
             kernel_workspace,
-            _worker_guard: worker_guard,
-            model: self,
             rng: bs_rng,
             expand_errors: Arc::clone(&self.expand_errors),
+            model: self,
         }))
     }
 
     fn init_position<R: rand::Rng + ?Sized>(
         &self,
         rng: &mut R,
+        chain_id: u64,
         position: &mut [f64],
-    ) -> anyhow::Result<()> {
+    ) -> std::result::Result<(), nuts_rs::InitPositionError> {
         match &self.init_positions {
             Some(positions) => {
-                let chain_id = MY_CHAIN_ID.with(|c| c.get()).unwrap_or(0);
-                let idx = chain_id % positions.len();
+                let idx = if positions.len() == 1 {
+                    0
+                } else {
+                    usize::try_from(chain_id)
+                        .ok()
+                        .filter(|&id| id < positions.len())
+                        .ok_or_else(|| {
+                            nuts_rs::InitPositionError::Fatal(anyhow::anyhow!(
+                                "No initial position for chain {chain_id}"
+                            ))
+                        })?
+                };
                 let src = &positions[idx];
                 if self.jitter {
                     for (p, &m) in position.iter_mut().zip(src.iter()) {
@@ -478,15 +354,14 @@ fn expansion_fallbacks(
     }
 }
 
-pub struct StanDensity<'model> {
+pub struct StanDensity {
     kernel_workspace: Option<crate::density_kernel::Workspace>,
-    _worker_guard: Option<crate::density_kernel::WorkerGuard>,
-    model: &'model StanModel,
-    rng: bridgestan::Rng<&'model bridgestan::StanLibrary>,
+    rng: bridgestan::Rng<Arc<bridgestan::StanLibrary>>,
+    model: Arc<StanModel>,
     expand_errors: Arc<AtomicUsize>,
 }
 
-impl<'model> HasDims for StanDensity<'model> {
+impl HasDims for StanDensity {
     fn dim_sizes(&self) -> HashMap<String, u64> {
         let mut m = HashMap::new();
         m.insert("dim".to_string(), self.model.num_constrained as u64);
@@ -494,7 +369,7 @@ impl<'model> HasDims for StanDensity<'model> {
     }
 }
 
-impl<'model> CpuLogpFunc for StanDensity<'model> {
+impl CpuLogpFunc for StanDensity {
     type LogpError = StanLogpError;
     type FlowParameters = ();
     type ExpandedVector = Vec<f64>;

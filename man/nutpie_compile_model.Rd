@@ -26,19 +26,12 @@ output-mode arguments such as \code{--auto-format} here; if supplied with an
 include model, nutpieR compiles fresh rather than risking a cache hit.}
 
 \item{compile_args}{Character vector of extra arguments passed to \code{make}
-during compilation. On macOS, nutpieR keeps Stan's fast process-wide
-\code{tbbmalloc_proxy} allocator but patches its bundled source to be safe
-(GitHub #36); this is automatic and idempotent. Set
-\code{NUTPIER_NO_TBB_PROXY_PATCH=1} to skip the patch, or pass
-\code{"TBB_LIBRARIES=tbb"} here to drop the proxy entirely (safe, but ~17\%
-slower on large, many-chain models). If an unpatched proxy is loaded,
-nutpieR stops sampling and asks you to restart R because all subsequent R
-allocations in that process are unsafe.}
+during compilation. nutpieR always enables \code{STAN_THREADS} for parallel
+chains. On macOS, it links core TBB without the process-wide allocator.}
 
 \item{verbose}{Integer controlling compilation output. \code{0} = silent,
 \code{1} (default) = print status messages.
-Note: full make/stanc output (verbose=2) is not yet supported because
-bridgestan captures subprocess output internally rather than streaming it.}
+Compiler output is captured and shown if the build fails.}
 
 \item{cache}{Logical, default \code{TRUE}. When \code{TRUE}, reuse a previously
 compiled artifact when the source, BridgeStan version, and compile
@@ -51,7 +44,11 @@ compiled shared library.
 }
 \description{
 Compiles a Stan model to a shared library using BridgeStan.
-Downloads BridgeStan sources on first use (this is slow).
+Downloads BridgeStan sources on first use unless \code{BRIDGESTAN} points to
+a trusted, writable BridgeStan source directory (2.9.0 or compatible newer
+version, including Stan and its submodules). The build runs its Makefile
+and writes build artifacts there. nutpieR does not patch that tree.
+Use a fresh directory when changing revisions or build settings.
 }
 \section{Caching}{
 
@@ -78,7 +75,7 @@ otherwise nutpieR stops with guidance rather than using different compiler
 semantics.
 
 The cache is bounded by \code{\link[=nutpie_prune_cache]{nutpie_prune_cache()}},
-which runs automatically at the end of every successful compile
+which runs automatically after a new persistent cache entry is built
 (cap: 16 entries, min age before eviction: 14 days).
 
 Cache controls:
@@ -102,8 +99,9 @@ the OS dynamic linker (\code{dlopen}) returns the previously loaded library
 rather than the new one, so edits silently had no effect (see GitHub
 issue #23). Distinct content → distinct path → fresh \code{dlopen}. Any
 stale \verb{<basename>_model.so} and \verb{<basename>_model.cache_meta} files
-left over from earlier versions can be deleted; nutpieR no longer
-reads or writes them.
+left over from earlier versions can be deleted. The normal cached/staged
+route no longer reads or writes them; the conservative untracked file route
+can still leave a source-adjacent model library and \code{.hpp} file.
 }
 
 \examples{

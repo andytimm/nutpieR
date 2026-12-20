@@ -28,7 +28,23 @@ remotes::install_github("andytimm/nutpieR")
   - Windows: [Rtools](https://cran.r-project.org/bin/windows/Rtools/)
   - macOS: Xcode Command Line Tools (`xcode-select --install`)
   - Linux: `build-essential` (Debian/Ubuntu) or equivalent
-- **Rust**: `rustc >= 1.85` and `cargo` ([install via rustup](https://rustup.rs/)) — only needed when installing from source
+- **Rust**: `rustc >= 1.88` and `cargo` ([install via rustup](https://rustup.rs/)) — only needed when installing from source
+
+### Using a local BridgeStan build
+
+By default nutpieR downloads BridgeStan 2.9.0 (Stan 2.39). To use newer
+Stan functions, point `BRIDGESTAN` at a trusted BridgeStan source tree
+with the matching Stan submodules and compiler, for example:
+
+```r
+Sys.setenv(BRIDGESTAN = path.expand("~/code/bridgestan"))
+model <- nutpie_compile_model("model.stan")
+Sys.unsetenv("BRIDGESTAN")  # use the default for future compilations
+```
+
+Use a writable, separate checkout for each revision. nutpieR runs its
+Makefile, which writes build artifacts, but does not patch its sources.
+Recompile older models after upgrading: the bindings require the 2.9 C API.
 
 ## Usage
 
@@ -83,6 +99,21 @@ nutpie_warmup_draws(draws)
 nutpie_warmup_diagnostics(draws)
 ```
 
+### Progress reporting
+
+The current CRAN release of `cli` (3.6.6) uses the original progress bar.
+To try per-chain bars, install the development version and restart R:
+
+```r
+pak::pak("r-lib/cli")
+```
+
+Per-chain bars require `cli >= 3.6.6.9000` and an ANSI-capable terminal,
+the RStudio Console (RStudio 2026.06.0+242 or later), or the Positron R
+Console. For Positron, `cli` checks `.Platform$GUI == "Positron"` rather
+than a build number. Run `cli::is_ansi_tty()` in the console to check
+support. Custom `chain_format` strings keep the original progress bar.
+
 ### Sampling parameters
 
 ```r
@@ -102,6 +133,25 @@ draws <- nutpie_sample(
   store_mass_matrix = FALSE   # store mass matrix?
 )
 ```
+
+### Experimental WALNUTS
+
+WALNUTS adapts integration steps within each trajectory. It is opt-in and is
+not a guaranteed speed improvement:
+
+```r
+draws <- nutpie_sample(model, data = dat, walnuts = TRUE)
+# Optional endpoint criterion and micro-step adaptation:
+draws <- nutpie_sample(model, data = dat,
+  walnuts = list(energy_criterion = "endpoint", target_macro_steps = 15))
+```
+
+Ordinary NUTS remains the default. In broad posteriorDB checks, default WALNUTS
+was not generally more efficient and mixed poorly on some models, including
+runs with no divergences. Check R-hat and ESS, and compare with ordinary NUTS.
+Use ESS per second and `n_gradients` to compare work; WALNUTS tree steps are not
+gradient counts. Effective controls are saved in `attr(draws, "sampler_config")`.
+See `?nutpie_sample` for controls and cost limits.
 
 ### Draw-based diagonal mass matrix adaptation
 
@@ -145,7 +195,7 @@ To write your own kernel, I'd suggest starting with the kernel-writing guide at
 
 ## How it works
 
-nutpieR compiles Stan models via the BridgeStan Rust crate and samples using the nuts-rs NUTS sampler. During sampling, Rust calls the compiled Stan shared library directly through BridgeStan's C ABI -- R is not involved in the sampling loop. Each chain runs on its own thread via rayon.
+nutpieR compiles Stan models via the BridgeStan Rust crate and samples using the nuts-rs NUTS sampler. During sampling, Rust calls the compiled Stan shared library directly through BridgeStan's C ABI -- R is not involved in the sampling loop. Sampling workers run entirely in Rust using native threads.
 
 Results are transferred from Rust to R via Apache Arrow and returned as a `posterior::draws_array`.
 

@@ -1,7 +1,11 @@
 #' Compile a Stan model
 #'
 #' Compiles a Stan model to a shared library using BridgeStan.
-#' Downloads BridgeStan sources on first use (this is slow).
+#' Downloads BridgeStan sources on first use unless `BRIDGESTAN` points to
+#' a trusted, writable BridgeStan source directory (2.9.0 or compatible newer
+#' version, including Stan and its submodules). The build runs its Makefile
+#' and writes build artifacts there. nutpieR does not patch that tree.
+#' Use a fresh directory when changing revisions or build settings.
 #'
 #' @section Caching:
 #'
@@ -27,7 +31,7 @@
 #' semantics.
 #'
 #' The cache is bounded by [`nutpie_prune_cache()`][nutpie_prune_cache],
-#' which runs automatically at the end of every successful compile
+#' which runs automatically after a new persistent cache entry is built
 #' (cap: 16 entries, min age before eviction: 14 days).
 #'
 #' Cache controls:
@@ -48,8 +52,9 @@
 #' rather than the new one, so edits silently had no effect (see GitHub
 #' issue #23). Distinct content → distinct path → fresh `dlopen`. Any
 #' stale `<basename>_model.so` and `<basename>_model.cache_meta` files
-#' left over from earlier versions can be deleted; nutpieR no longer
-#' reads or writes them.
+#' left over from earlier versions can be deleted. The normal cached/staged
+#' route no longer reads or writes them; the conservative untracked file route
+#' can still leave a source-adjacent model library and `.hpp` file.
 #'
 #' @param stan_file Path to a `.stan` file. Exactly one of `stan_file` or
 #'   `code` must be provided.
@@ -60,18 +65,11 @@
 #'   output-mode arguments such as `--auto-format` here; if supplied with an
 #'   include model, nutpieR compiles fresh rather than risking a cache hit.
 #' @param compile_args Character vector of extra arguments passed to `make`
-#'   during compilation. On macOS, nutpieR keeps Stan's fast process-wide
-#'   `tbbmalloc_proxy` allocator but patches its bundled source to be safe
-#'   (GitHub #36); this is automatic and idempotent. Set
-#'   `NUTPIER_NO_TBB_PROXY_PATCH=1` to skip the patch, or pass
-#'   `"TBB_LIBRARIES=tbb"` here to drop the proxy entirely (safe, but ~17%
-#'   slower on large, many-chain models). If an unpatched proxy is loaded,
-#'   nutpieR stops sampling and asks you to restart R because all subsequent R
-#'   allocations in that process are unsafe.
+#'   during compilation. nutpieR always enables `STAN_THREADS` for parallel
+#'   chains. On macOS, it links core TBB without the process-wide allocator.
 #' @param verbose Integer controlling compilation output. `0` = silent,
 #'   `1` (default) = print status messages.
-#'   Note: full make/stanc output (verbose=2) is not yet supported because
-#'   bridgestan captures subprocess output internally rather than streaming it.
+#'   Compiler output is captured and shown if the build fails.
 #' @param cache Logical, default `TRUE`. When `TRUE`, reuse a previously
 #'   compiled artifact when the source, BridgeStan version, and compile
 #'   flags all match. When `FALSE`, compile to a fresh tempdir without
@@ -127,12 +125,12 @@ nutpie_compile_model <- function(stan_file = NULL, code = NULL,
   stanc_args <- normalize_stanc_include_paths(stanc_args)
   bundle <- bundle_for_compile(source_path, code, stanc_args, compile_args)
 
-  # If an unusual stanc output-mode override prevents us from obtaining both
-  # compiler-resolved dependencies and expanded source, never claim a cache
-  # hit.  A fresh build is slower but cannot silently reuse an old model.
+  # Compiler/make overrides or stanc resolution failures can prevent reliable
+  # dependency tracking and source expansion. Never claim a cache hit then:
+  # a fresh build is slower but cannot silently reuse an old model.
   if (isTRUE(attr(bundle, "untracked_includes"))) {
     warning(
-      "Could not safely track #include dependencies with these `stanc_args`; ",
+      "Could not safely track #include dependencies with the current compiler/make settings; ",
       "compiling without the persistent cache.",
       call. = FALSE
     )
@@ -146,6 +144,42 @@ nutpie_compile_model <- function(stan_file = NULL, code = NULL,
   } else {
     compile_no_cache(bundle, stanc_args, compile_args, verbose)
   }
+}
+
+# Keep make's target, user arguments, and single STANCFLAGS assignment in
+# BridgeStan order. Do not shell-quote argv: processx handles Windows quoting.
+compile_stan_model <- function(stan_file, stanc_args, compile_args) {
+  if (!endsWith(stan_file, ".stan")) stop("File must be a .stan file", call. = FALSE)
+  target <- paste0(sub("[.]stan$", "", stan_file), "_model.so")
+  flags <- c(paste0("--include-paths=", dirname(stan_file)), stanc_args)
+  # Command-line assignments take precedence over make/local and the environment.
+  args <- c(target, compile_args, "STAN_THREADS=true",
+            if (Sys.info()[["sysname"]] == "Darwin") "TBB_LIBRARIES=tbb",
+            paste0("STANCFLAGS=", paste(flags, collapse = " ")))
+  wd <- prepare_bridgestan_build()
+  logs <- tempfile(c("nutpieR-make-out-", "nutpieR-make-err-"))
+  on.exit(unlink(logs), add = TRUE)
+  suspendInterrupts({
+    make <- processx::process$new(
+      "make", args, wd = wd,
+      stdout = logs[1L], stderr = logs[2L], cleanup_tree = TRUE, windows_hide_window = TRUE
+    )
+    on.exit(suspendInterrupts({
+      # kill() stops the Unix process group, including macOS system tools
+      # whose environment marker is hidden from kill_tree().
+      make$kill()
+      make$kill_tree()
+    }), add = TRUE, after = FALSE)
+  })
+  # Service the R console's event loop even when make produces no output.
+  while (make$is_alive()) Sys.sleep(0.05)
+  status <- make$get_exit_status()
+  if (status != 0L) {
+    stop("Model compilation failed (make exit ", status, "):\n",
+         paste(c(readLines(logs[2L], warn = FALSE), readLines(logs[1L], warn = FALSE)),
+               collapse = "\n"), call. = FALSE)
+  }
+  private_tbb_model(target)
 }
 
 #' @export

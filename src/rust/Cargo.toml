@@ -3,7 +3,7 @@ name = 'nutpieR'
 publish = false
 version = '0.1.0'
 edition = '2021'
-rust-version = '1.85'
+rust-version = '1.88'
 
 [lib]
 crate-type = [ 'staticlib' ]
@@ -11,12 +11,12 @@ name = 'nutpieR'
 
 [dependencies]
 extendr-api = '0.9.0'
-nuts-rs = { version = '~0.18.2', features = ['arrow'] }
+nuts-rs = { version = '=0.19.1', features = ['arrow'] }
 anyhow = '1'
 thiserror = '2'
 rand = '0.10'
-arrow = { version = '58', default-features = false }
-bridgestan = { version = '2.8', features = ['download-bridgestan-src'] }
+arrow = { version = '59', default-features = false }
+bridgestan = { version = '2.9', features = ['download-bridgestan-src'] }
 dirs = '6'
 libc = '0.2'
 libloading = '0.8'
@@ -25,14 +25,14 @@ serde = '1'
 serde_json = '1'
 
 [patch.crates-io]
-# Patch bridgestan to add allowlist filters in build.rs.
+# Patch bridgestan to ship pre-generated bs_* bindings without bindgen/libclang.
 # On Windows, bindgen picks up CRT symbols from stddef.h/stdbool.h
 # (e.g. _errno, __security_init_cookie) which are not exported by
 # the Stan model DLL, causing GetProcAddress failures at load time.
 # Also patched: download_bridgestan_src() verifies TLS against the OS
 # trust store (ureq platform-verifier) instead of bundled webpki-roots,
 # so corporate-proxy CAs work (issue #30).
-bridgestan = { path = "patches/bridgestan-2.8.0" }
+bridgestan = { path = "patches/bridgestan-2.9.0" }
 
 [profile.release]
 lto = "thin"

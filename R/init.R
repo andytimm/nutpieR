@@ -60,214 +60,86 @@ resolve_init <- function(init, init_mean, handle, num_chains, seed) {
     return(list(positions = NULL, jitter = TRUE))
   }
 
+  seeds <- with_local_seed(seed, sample.int(.Machine$integer.max, num_chains))
+  if (is.numeric(init) && length(init) == 1L) {
+    if (!is.finite(init) || init < 0) {
+      stop("`init` scalar must be a non-negative finite number.", call. = FALSE)
+    }
+    if (init == 0) seeds <- seeds[1L]
+    positions <- lapply(seeds, function(s) bs_param_initialize(handle, "{}", s, init))
+    return(list(positions = positions, jitter = FALSE))
+  }
+
   if (is.function(init)) {
-    positions <- resolve_function_init(init, handle, num_chains, seed)
-    return(list(positions = positions, jitter = FALSE))
+    if (!length(formals(init))) {
+      stop("`init` function must accept at least one argument (chain_id).", call. = FALSE)
+    }
+    init <- lapply(seq_len(num_chains), function(i) {
+      value <- init(i)
+      if (!is.list(value) || is.null(names(value))) {
+        stop("`init` function must return a named list for chain_id = ", i, call. = FALSE)
+      }
+      value
+    })
   }
-
-  if (is.numeric(init) && !is.list(init) && length(init) == 1L) {
-    positions <- resolve_numeric_init(init, handle, num_chains, seed)
-    return(list(positions = positions, jitter = FALSE))
-  }
-
   if (is.character(init)) {
-    if (length(init) == 1L) {
-      parsed <- jsonlite::fromJSON(init, simplifyVector = TRUE)
-      return(resolve_init(parsed, NULL, handle, num_chains, seed))
+    if (!length(init) %in% c(1L, num_chains)) {
+      stop("When `init` is a character vector, its length must be 1 or num_chains.", call. = FALSE)
     }
-    if (length(init) == num_chains) {
-      parsed <- lapply(init, jsonlite::fromJSON, simplifyVector = TRUE)
-      return(resolve_init(parsed, NULL, handle, num_chains, seed))
-    }
-    stop("When `init` is a character vector, its length must be 1 or num_chains.",
-         call. = FALSE)
+    init <- if (length(init) == 1L) jsonlite::fromJSON(init) else as.list(init)
   }
-
-  if (is.list(init)) {
-    positions <- init_list_to_positions(init, handle, num_chains, seed)
-    return(list(positions = positions, jitter = FALSE))
-  }
-
-  stop("`init` must be NULL, a scalar numeric, a function, a named list, a ",
-       "list of named lists, or a JSON path.", call. = FALSE)
-}
-
-#' Resolve a scalar-numeric `init`: Uniform(-x, x) per chain on the
-#' unconstrained scale. `x == 0` means every chain starts at the origin (no
-#' jitter). For `x > 0`, per-chain seeds are derived deterministically from
-#' `seed` so the same `seed` gives the same starts.
-#' @noRd
-resolve_numeric_init <- function(x, handle, num_chains, seed) {
-  x <- as.numeric(x)
-  if (!is.finite(x) || x < 0) {
-    stop("`init` scalar must be a non-negative finite number (got ", x, ").",
-         call. = FALSE)
-  }
-  ndim <- bs_ndim_unc(handle)
-  if (x == 0) {
-    return(list(rep(0, ndim)))
-  }
-  with_local_seed(seed, {
-    lapply(seq_len(num_chains), function(i) {
-      stats::runif(ndim, min = -x, max = x)
-    })
-  })
-}
-
-#' Resolve a function-form `init`: call `f(chain_id)` for `chain_id` in
-#' `1:num_chains` and treat each result as a (possibly partial) constrained
-#' named list. Each per-chain list is expanded via `expand_constrained_init`
-#' with its own deterministic seed.
-#' @noRd
-resolve_function_init <- function(f, handle, num_chains, seed) {
-  if (length(formals(f)) < 1L) {
-    stop("`init` function must accept at least one argument (chain_id).",
-         call. = FALSE)
-  }
-  block_names <- bs_block_names(handle)
-  valid_bases <- unique(sub("\\..*$", "", block_names))
-  chain_seeds <- with_local_seed(seed, {
-    sample.int(.Machine$integer.max, num_chains)
-  })
-  lapply(seq_len(num_chains), function(i) {
-    val <- f(i)
-    if (!is.list(val) || is.null(names(val)) || any(names(val) == "")) {
-      stop("`init` function must return a named list of parameter values ",
-           "(got result for chain_id = ", i, " that is not a named list).",
-           call. = FALSE)
-    }
-    if (!all(vapply(val, is.numeric, logical(1)))) {
-      stop("`init` function returned non-numeric values for chain_id = ", i,
-           ".", call. = FALSE)
-    }
-    expand_constrained_init(val, handle, block_names, valid_bases,
-                            seed = chain_seeds[i])
-  })
-}
-
-#' Expand a (possibly partial) constrained named list into a full unconstrained
-#' vector. Missing parameters are filled by constraining a uniform(-2, 2) draw
-#' in unconstrained space to produce well-shaped defaults for each declared
-#' block-level parameter. `block_names` / `valid_bases` may be supplied by
-#' callers that hoist them out of a per-chain loop. When `seed` is non-NULL the
-#' random fill is driven by that seed (global RNG state is preserved).
-#' @noRd
-expand_constrained_init <- function(params_list, handle,
-                                    block_names = bs_block_names(handle),
-                                    valid_bases = unique(sub("\\..*$", "", block_names)),
-                                    seed = NULL) {
-  defaults <- if (all(valid_bases %in% names(params_list))) {
-    NULL
-  } else {
-    fill <- function() {
-      rand_unc <- stats::runif(bs_ndim_unc(handle), min = -2, max = 2)
-      bs_param_constrain_block(handle, rand_unc)
-    }
-    if (is.null(seed)) fill() else with_local_seed(seed, fill())
-  }
-
-  theta_flat <- flat_overlay(params_list, block_names, defaults)
-  bs_param_unconstrain(handle, theta_flat)
-}
-
-#' Overlay a user-provided named list onto the flat block-level parameter
-#' vector that BridgeStan's `param_unconstrain` expects.
-#'
-#' `block_names` is the dot-indexed output of `bs_block_names(handle)`, in
-#' BridgeStan's column-major / last-index-major order. Each entry of
-#' `user_list` is flattened in R's native (column-major) order — which matches
-#' BridgeStan's order for any rank — and placed at the corresponding indices.
-#' When `defaults` is NULL, every base name in `block_names` must appear in
-#' `user_list`; otherwise missing entries come from `defaults`.
-#' @noRd
-flat_overlay <- function(user_list, block_names, defaults = NULL) {
-  if (length(block_names) == 0L) return(numeric(0))
-
-  bases <- sub("\\..*$", "", block_names)
-  unique_bases <- unique(bases)
-
-  user_names <- names(user_list)
-  bad <- setdiff(user_names, unique_bases)
-  if (length(bad) > 0L) {
-    stop("Unknown parameter(s): ", paste(bad, collapse = ", "),
-         "\nAvailable: ", paste(unique_bases, collapse = ", "),
-         call. = FALSE)
-  }
-
-  if (is.null(defaults)) {
-    missing_nms <- setdiff(unique_bases, user_names)
-    if (length(missing_nms) > 0L) {
-      stop("Missing required parameter(s): ",
-           paste(missing_nms, collapse = ", "), call. = FALSE)
-    }
-    out <- numeric(length(block_names))
-  } else {
-    if (length(defaults) != length(block_names)) {
-      stop("defaults length (", length(defaults),
-           ") does not match block_names length (",
-           length(block_names), ").", call. = FALSE)
-    }
-    out <- as.numeric(defaults)
-  }
-
-  idx_by_base <- split(seq_along(bases), bases)
-  for (base in user_names) {
-    idx <- idx_by_base[[base]]
-    flat <- as.numeric(user_list[[base]])
-    if (length(flat) != length(idx)) {
-      stop("Parameter '", base, "' has ", length(flat),
-           " values but expected ", length(idx), ".", call. = FALSE)
-    }
-    out[idx] <- flat
-  }
-  out
-}
-
-#' Convert a list-form `init` (single list | list-of-lists) to a list of
-#' unconstrained position vectors. `seed` drives reproducibility of any
-#' per-chain random fill for partial inits.
-#' @noRd
-init_list_to_positions <- function(init, handle, num_chains, seed) {
   if (!is.list(init)) {
-    stop("`init` must be a named list, a list of named lists, or a JSON path.",
-         call. = FALSE)
+    stop("`init` must be NULL, a scalar numeric, a function, a named list, a ",
+         "list of named lists, or a JSON path.", call. = FALSE)
   }
 
-  block_names <- bs_block_names(handle)
-  valid_bases <- unique(sub("\\..*$", "", block_names))
-
+  # The last element of each Stan block carries its extents, including
+  # singleton dimensions that auto-unboxing a numeric value would lose.
+  blocks <- bs_block_names(handle)
+  bases <- sub("\\..*$", "", blocks)
+  last <- !duplicated(bases, fromLast = TRUE)
+  dims <- lapply(strsplit(blocks[last], ".", fixed = TRUE), function(x) as.integer(x[-1L]))
+  names(dims) <- bases[last]
   if (is_single_named_param_list(init)) {
-    if (all(valid_bases %in% names(init))) {
-      # Fully specified — broadcast a single position to every chain.
-      pos <- expand_constrained_init(init, handle, block_names, valid_bases,
-                                     seed = seed)
-      return(list(pos))
+    if (all(names(dims) %in% names(init))) seeds <- seeds[1L]
+    init <- rep(list(init), length(seeds))
+  } else if (length(init) != num_chains) {
+    stop("`init` must have length ", num_chains, " (num_chains), got ", length(init), ".", call. = FALSE)
+  }
+  positions <- lapply(seq_along(init), function(i) {
+    values <- init[[i]]
+    if (is.character(values)) values <- jsonlite::fromJSON(values)
+    if (!is.list(values) || !is_single_named_param_list(values)) {
+      stop("Each per-chain `init` element must be a named list of parameter values.", call. = FALSE)
     }
-    # Partial — fill missing parameters independently per chain so chains
-    # don't all start at the same random point.
-    chain_seeds <- with_local_seed(seed, {
-      sample.int(.Machine$integer.max, num_chains)
-    })
-    return(lapply(chain_seeds, function(s) {
-      expand_constrained_init(init, handle, block_names, valid_bases, seed = s)
-    }))
-  }
-
-  if (length(init) != num_chains) {
-    stop("`init` must have length ", num_chains, " (num_chains), got ",
-         length(init), ".", call. = FALSE)
-  }
-  chain_seeds <- with_local_seed(seed, {
-    sample.int(.Machine$integer.max, num_chains)
+    json <- init_json(values, dims)
+    bs_param_initialize(handle, json, seeds[i], 2)
   })
-  Map(function(p, s) {
-    if (is.character(p)) p <- jsonlite::fromJSON(p, simplifyVector = TRUE)
-    if (!is.list(p) || !is_single_named_param_list(p)) {
-      stop("Each per-chain `init` element must be a named list of parameter values.",
-           call. = FALSE)
+  list(positions = positions, jitter = FALSE)
+}
+
+init_json <- function(values, dims) {
+  # Stan ignores unknown names. Don't silently randomize misspelled starts.
+  bad <- setdiff(names(values), names(dims))
+  if (length(bad)) {
+    stop("Unknown parameter(s): ", paste(bad, collapse = ", "),
+         "\nAvailable: ", paste(names(dims), collapse = ", "), call. = FALSE)
+  }
+  if (anyDuplicated(names(values))) stop("Duplicate parameter names in `init`.", call. = FALSE)
+  for (name in names(values)) {
+    x <- values[[name]]
+    shape <- dims[[name]]
+    if (!is.numeric(x) || any(!is.finite(x))) {
+      stop("Parameter '", name, "' must contain finite numeric values.", call. = FALSE)
     }
-    expand_constrained_init(p, handle, block_names, valid_bases, seed = s)
-  }, init, chain_seeds)
+    if (length(x) != prod(shape)) {
+      stop("Parameter '", name, "' has ", length(x), " values but expected ",
+           prod(shape), ".", call. = FALSE)
+    }
+    values[[name]] <- if (length(shape)) array(as.numeric(x), shape) else jsonlite::unbox(as.numeric(x))
+  }
+  # Preserve interior starts one ULP from a constraint boundary.
+  as.character(jsonlite::toJSON(values, digits = I(17)))
 }
 
 #' Heuristic: a list is a "single param list" if it is named and no element is
@@ -282,4 +154,37 @@ is_single_named_param_list <- function(x) {
     is.list(el) && !is.null(names(el)) && all(names(el) != "")
   }, logical(1)))
   !any_nested_named_list
+}
+
+# nutpie_unconstrain() transforms a complete point without evaluating the density.
+flat_overlay <- function(user_list, block_names) {
+  if (length(block_names) == 0L) return(numeric(0))
+
+  bases <- sub("\\..*$", "", block_names)
+  unique_bases <- unique(bases)
+
+  user_names <- names(user_list)
+  bad <- setdiff(user_names, unique_bases)
+  if (length(bad) > 0L) {
+    stop("Unknown parameter(s): ", paste(bad, collapse = ", "),
+         "\nAvailable: ", paste(unique_bases, collapse = ", "),
+         call. = FALSE)
+  }
+
+  missing <- setdiff(unique_bases, user_names)
+  if (length(missing)) {
+    stop("Missing required parameter(s): ", paste(missing, collapse = ", "), call. = FALSE)
+  }
+  out <- numeric(length(block_names))
+  idx_by_base <- split(seq_along(bases), bases)
+  for (base in user_names) {
+    idx <- idx_by_base[[base]]
+    flat <- as.numeric(user_list[[base]])
+    if (length(flat) != length(idx)) {
+      stop("Parameter '", base, "' has ", length(flat),
+           " values but expected ", length(idx), ".", call. = FALSE)
+    }
+    out[idx] <- flat
+  }
+  out
 }

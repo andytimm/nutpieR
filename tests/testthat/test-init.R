@@ -1,170 +1,80 @@
-# --- Integration tests (real sampler runs) ----------------------------------
-
-test_that("init with full constrained list samples successfully", {
+resolve_normal_init <- function(init = NULL, chains = 2, seed = 42, init_mean = NULL) {
   skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  draws <- nutpie_sample(
-    test_models$normal,
-    data = normal_data(),
-    num_draws = 100, num_chains = 2, seed = 42, refresh = 0,
-    init = list(mu = 0, sigma = 1)
+  nutpieR:::resolve_init(
+    init = init, init_mean = init_mean, handle = open_normal_handle(),
+    num_chains = chains, seed = seed
   )
+}
+
+sample_with_init <- function(init, chains = 1, draws = 10, ...) {
+  skip_if(is.null(test_models$normal), "Normal model not compiled")
+  nutpie_sample(
+    test_models$normal, data = normal_data(), init = init,
+    num_draws = draws, num_chains = chains, seed = 42, refresh = 0, ...
+  )
+}
+
+test_that("a complete constrained list broadcasts one position and samples", {
+  init <- list(mu = 0.5, sigma = 1)
+  expect_equal(resolve_normal_init(init, chains = 4)$positions, list(c(0.5, 0)))
+  draws <- sample_with_init(init, chains = 2, draws = 100)
   expect_s3_class(draws, "draws_array")
   expect_equal(posterior::niterations(draws), 100)
 })
 
-test_that("init = function(chain_id) samples and yields distinct starts", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  # Real sampler run verifies the function-form init plumbs through cleanly
-  # (the per-chain dispatcher is checked directly below).
-  draws <- nutpie_sample(
-    test_models$normal,
-    data = normal_data(),
-    num_draws = 50, num_chains = 3, seed = 42, refresh = 0,
-    init = function(chain_id) list(mu = chain_id - 2, sigma = 1)
-  )
+test_that("init functions receive one-based chain IDs", {
+  init <- function(chain_id) list(mu = chain_id - 2, sigma = 1)
+  positions <- resolve_normal_init(init, chains = 3)$positions
+  expect_equal(positions, list(c(-1, 0), c(0, 0), c(1, 0)))
+  draws <- sample_with_init(init, chains = 3, draws = 50)
   expect_s3_class(draws, "draws_array")
   expect_equal(posterior::nchains(draws), 3)
-
-  # Internal check: dispatcher produces 3 distinct position vectors.
-  handle <- open_normal_handle()
-  resolved <- nutpieR:::resolve_init(
-    init = function(chain_id) list(mu = chain_id - 2, sigma = 1),
-    init_mean = NULL, handle = handle, num_chains = 3, seed = 42
-  )
-  positions <- resolved$positions
-  expect_length(positions, 3)
-  mu_starts <- vapply(positions, `[`, numeric(1), 1L)
-  expect_equal(sort(mu_starts), c(-1, 0, 1))
 })
 
-test_that("partial init is reproducible from sampler seed", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  handle <- open_normal_handle()
-
-  # The property under test: for a partial init, the per-chain random fill of
-  # the missing parameters is driven solely by `seed`, not the global RNG.
-  # Resolve twice with the same seed, advancing the global RNG in between, and
-  # assert the fills are identical. Checking the resolved positions (rather than
-  # a full sampler run) keeps this deterministic across platforms — an
-  # end-to-end draw comparison additionally demands bit-exact floating-point
-  # reproducibility from the Stan model, which some builds don't provide.
-  positions1 <- nutpieR:::resolve_init(
-    init = list(sigma = 1), init_mean = NULL,
-    handle = handle, num_chains = 2, seed = 123
-  )$positions
-  invisible(stats::runif(10))
-  positions2 <- nutpieR:::resolve_init(
-    init = list(sigma = 1), init_mean = NULL,
-    handle = handle, num_chains = 2, seed = 123
-  )$positions
-
-  expect_equal(positions1, positions2)
-})
-
-# --- Direct resolve_init unit tests (no sampler) ----------------------------
-
-test_that("partial named-list init fills missing params per chain", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  handle <- open_normal_handle()
-
-  # Only sigma is supplied; mu is missing and should be filled per chain.
-  resolved <- nutpieR:::resolve_init(
-    init = list(sigma = 1), init_mean = NULL,
-    handle = handle, num_chains = 4, seed = 42
-  )
-  positions <- resolved$positions
+test_that("partial init fills missing parameters per chain using only the sampler seed", {
+  init <- list(sigma = 1)
+  positions <- resolve_normal_init(init, chains = 4)$positions
   expect_length(positions, 4)
-  mu_starts <- vapply(positions, `[`, numeric(1), 1L)
-  # All chains' mu fills should be distinct (with probability ~1).
-  expect_equal(length(unique(mu_starts)), 4L)
-  # sigma slot (unconstrained = log(sigma) = log(1) = 0) should match per chain.
-  sigma_unc <- vapply(positions, `[`, numeric(1), 2L)
-  expect_true(all(abs(sigma_unc) < 1e-10))
+  expect_length(unique(vapply(positions, `[`, numeric(1), 1L)), 4)
+  expect_equal(vapply(positions, `[`, numeric(1), 2L), rep(0, 4))
+
+  invisible(stats::runif(10))
+  expect_identical(resolve_normal_init(init, chains = 4)$positions, positions)
+  expect_false(identical(resolve_normal_init(init, chains = 4, seed = 123)$positions, positions))
 })
 
-test_that("fully-specified named-list init broadcasts a single position", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  handle <- open_normal_handle()
-  resolved <- nutpieR:::resolve_init(
-    init = list(mu = 0.5, sigma = 1), init_mean = NULL,
-    handle = handle, num_chains = 4, seed = 42
+test_that("per-chain lists are unconstrained in chain order", {
+  init <- list(
+    list(mu = -2, sigma = 0.5),
+    list(mu = 0, sigma = 1),
+    list(mu = 2, sigma = 4)
   )
-  # Length-1 = broadcast (Rust copies it to every chain).
-  expect_length(resolved$positions, 1L)
-})
-
-test_that("list-of-lists init produces one position per chain", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  handle <- open_normal_handle()
-  resolved <- nutpieR:::resolve_init(
-    init = list(
-      list(mu = -2, sigma = 0.5),
-      list(mu = 0, sigma = 1),
-      list(mu = 2, sigma = 4)
-    ),
-    init_mean = NULL, handle = handle, num_chains = 3, seed = 42
+  expect_equal(
+    resolve_normal_init(init, chains = 3)$positions,
+    list(c(-2, log(0.5)), c(0, 0), c(2, log(4)))
   )
-  expect_length(resolved$positions, 3L)
-  # Each chain's mu (unconstrained = constrained for unbounded mu) should
-  # match the supplied value.
-  mu_starts <- vapply(resolved$positions, `[`, numeric(1), 1L)
-  expect_setequal(mu_starts, c(-2, 0, 2))
 })
 
-test_that("init from JSON file path parses and resolves", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
+test_that("a JSON file supplies constrained values", {
   tmp <- tempfile(fileext = ".json")
   on.exit(unlink(tmp))
-  jsonlite::write_json(list(mu = 0, sigma = 1), tmp, auto_unbox = TRUE)
-
-  handle <- open_normal_handle()
-  resolved <- nutpieR:::resolve_init(
-    init = tmp, init_mean = NULL,
-    handle = handle, num_chains = 1, seed = 42
-  )
-  # Fully-specified -> broadcast (length 1).
-  expect_length(resolved$positions, 1L)
-  expect_length(resolved$positions[[1]], 2L)
+  jsonlite::write_json(list(mu = 1, sigma = 2), tmp, auto_unbox = TRUE)
+  expect_equal(resolve_normal_init(tmp)$positions, list(c(1, log(2))))
 })
 
-test_that("init = 0 starts every chain at the origin", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  handle <- open_normal_handle()
-  resolved <- nutpieR:::resolve_init(
-    init = 0, init_mean = NULL,
-    handle = handle, num_chains = 2, seed = 42
-  )
-  # Scalar 0 broadcasts a single all-zero position (Rust copies to every chain).
-  expect_length(resolved$positions, 1L)
-  expect_true(all(resolved$positions[[1]] == 0))
+test_that("zero broadcasts the origin and a positive radius gives bounded starts", {
+  expect_equal(resolve_normal_init(0)$positions, list(c(0, 0)))
+  positions <- resolve_normal_init(2, chains = 3)$positions
+  expect_length(positions, 3)
+  expect_length(unique(positions), 3)
+  expect_true(all(abs(unlist(positions)) <= 2))
 })
 
-test_that("init = <positive scalar> draws Uniform(-x, x) per chain", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  handle <- open_normal_handle()
-  resolved <- nutpieR:::resolve_init(
-    init = 2, init_mean = NULL,
-    handle = handle, num_chains = 3, seed = 42
-  )
-  expect_length(resolved$positions, 3L)
-  # All draws within [-2, 2].
-  all_vals <- unlist(resolved$positions)
-  expect_true(all(all_vals >= -2 & all_vals <= 2))
+test_that("finite parameter values must also give a finite log density", {
+  expect_error(resolve_normal_init(list(mu = 1e200, sigma = 1)))
 })
 
-test_that("partial init resolves even when generated quantities can't be evaluated", {
-  # Regression: partial-init random fills used to call full param_constrain
-  # (TP + GQ), so a model with bounded GQ that fails at random unconstrained
-  # values would fail at init. The block-only constrain path avoids GQ.
+test_that("partial init skips generated quantities", {
   bad_gq_model <- tryCatch(
     nutpie_compile_model(code = "
       parameters {
@@ -181,146 +91,31 @@ test_that("partial init resolves even when generated quantities can't be evaluat
   skip_if(is.null(bad_gq_model), "Bad-GQ model failed to compile")
 
   handle <- nutpieR:::bs_open(bad_gq_model$lib_path, "", 0L)
-  expect_no_error(
-    resolved <- nutpieR:::resolve_init(
-      init = list(sigma = 1), init_mean = NULL,
-      handle = handle, num_chains = 2, seed = 42
-    )
+  resolved <- nutpieR:::resolve_init(
+    init = list(sigma = 1), init_mean = NULL,
+    handle = handle, num_chains = 2, seed = 42
   )
   expect_length(resolved$positions, 2L)
 })
 
-# --- Error-path tests -------------------------------------------------------
+test_that("sampling rejects invalid init arguments", {
+  init <- list(mu = 0, sigma = 1)
+  expect_error(sample_with_init(list(nonexistent = 0)), "Unknown parameter")
+  expect_error(suppressWarnings(sample_with_init(init, init_mean = 0)), "Supply either")
+  expect_error(sample_with_init(list(init, init), chains = 3))
+  expect_error(sample_with_init(-1), "non-negative")
+  expect_error(sample_with_init(function() init), "at least one argument")
+  expect_error(sample_with_init(function(chain_id) "not a list"), "named list")
+})
 
-test_that("init errors on unknown parameter name", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
+test_that("deprecated init_mean broadcasts scalars and jitters unconstrained positions", {
+  for (mean in list(0.5, c(0.5, 1))) {
+    expect_warning(resolved <- resolve_normal_init(init_mean = mean), "init_mean.*deprecated")
+    expect_equal(resolved$positions, list(rep_len(mean, 2)))
+    expect_true(resolved$jitter)
+  }
   expect_error(
-    nutpie_sample(
-      test_models$normal,
-      data = normal_data(),
-      num_draws = 10, num_chains = 1, seed = 42, refresh = 0,
-      init = list(nonexistent = 0)
-    ),
-    "Unknown parameter"
-  )
-})
-
-test_that("init and init_mean are mutually exclusive", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  expect_error(
-    suppressWarnings(nutpie_sample(
-      test_models$normal,
-      data = normal_data(),
-      num_draws = 10, num_chains = 1, seed = 42, refresh = 0,
-      init = list(mu = 0, sigma = 1),
-      init_mean = 0
-    )),
-    "Supply either"
-  )
-})
-
-test_that("init with wrong per-chain list length errors", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  # 3 chains but only 2 init lists
-  expect_error(
-    nutpie_sample(
-      test_models$normal,
-      data = normal_data(),
-      num_draws = 10, num_chains = 3, seed = 42, refresh = 0,
-      init = list(
-        list(mu = 0, sigma = 1),
-        list(mu = 1, sigma = 2)
-      )
-    )
-  )
-})
-
-test_that("init = <negative scalar> errors", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  expect_error(
-    nutpie_sample(
-      test_models$normal,
-      data = normal_data(),
-      num_draws = 10, num_chains = 1, seed = 42, refresh = 0,
-      init = -1
-    ),
-    "non-negative"
-  )
-})
-
-test_that("init function with zero args errors with clear message", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  expect_error(
-    nutpie_sample(
-      test_models$normal,
-      data = normal_data(),
-      num_draws = 10, num_chains = 1, seed = 42, refresh = 0,
-      init = function() list(mu = 0, sigma = 1)
-    ),
-    "at least one argument"
-  )
-})
-
-test_that("init function returning non-list errors", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  expect_error(
-    nutpie_sample(
-      test_models$normal,
-      data = normal_data(),
-      num_draws = 10, num_chains = 1, seed = 42, refresh = 0,
-      init = function(chain_id) "not a list"
-    ),
-    "named list"
-  )
-})
-
-# --- init_mean (soft-deprecated) --------------------------------------------
-
-test_that("init_mean = scalar broadcasts to the unconstrained dim", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  handle <- open_normal_handle()  # ndim_unc = 2 (mu, log(sigma))
-  expect_warning(
-    resolved <- nutpieR:::resolve_init(
-      init = NULL, init_mean = 0.5, handle = handle, num_chains = 2, seed = 42
-    ),
-    "init_mean.*deprecated"
-  )
-  expect_length(resolved$positions, 1L)  # broadcast
-  expect_equal(resolved$positions[[1]], c(0.5, 0.5))
-  expect_true(resolved$jitter)
-})
-
-test_that("init_mean = numeric vector of correct length passes through", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  handle <- open_normal_handle()
-  expect_warning(
-    resolved <- nutpieR:::resolve_init(
-      init = NULL, init_mean = c(0.5, 1.0), handle = handle,
-      num_chains = 2, seed = 42
-    ),
-    "init_mean.*deprecated"
-  )
-  expect_equal(resolved$positions[[1]], c(0.5, 1.0))
-  expect_true(resolved$jitter)
-})
-
-test_that("init_mean of wrong length errors", {
-  skip_if(is.null(test_models$normal), "Normal model not compiled")
-
-  handle <- open_normal_handle()
-  expect_error(
-    suppressWarnings(nutpieR:::resolve_init(
-      init = NULL, init_mean = c(0.1, 0.2, 0.3), handle = handle,
-      num_chains = 2, seed = 42
-    )),
+    suppressWarnings(resolve_normal_init(init_mean = c(0.1, 0.2, 0.3))),
     "does not match model dimension"
   )
 })

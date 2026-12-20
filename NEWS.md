@@ -1,3 +1,29 @@
+# nutpieR 1.10.0
+
+* Improved sampling progress tracking, including per-chain progress bars,
+  step sizes, divergences and gradient counts. Multiline progress requires
+  cli >= 3.6.6.9000 and an ANSI-capable terminal, RStudio 2026.06.0+242 or
+  later, or the Positron R Console (no minimum version checked by cli).
+  The current CRAN release (cli 3.6.6) retains the original progress bar.
+  To try multiline progress, install the development version with
+  `pak::pak("r-lib/cli")`.
+* Added experimental WALNUTS sampling via `walnuts = TRUE`. WALNUTS can help
+  with particularly difficult posterior geometry, but this experimental
+  version can mix poorly even without divergences. Check R-hat and ESS
+  and compare with ordinary NUTS.
+* Updated BridgeStan to 2.9.0. Previously compiled models need recompiling.
+  macOS builds no longer patch BridgeStan sources or replace R's memory
+  allocator.
+* Set the `BRIDGESTAN` environment variable to point to a local BridgeStan
+  source tree, for example to use Stan 2.40 functions with BridgeStan main.
+* Updated nuts-rs to 0.19.1, including soft gradient clipping for extreme
+  gradients. Building from source now requires Rust 1.88 or later.
+* BridgeStan now handles explicit initialization, including random completion
+  of partial starts and log-density checks. Seeded random starts may differ
+  from earlier versions. `init = NULL` is unchanged.
+* Interrupting sampling or compilation now stops the underlying workers
+  and returns control to R without an error or panic message.
+
 # nutpieR 1.9.2
 
 * Added `adaptation = "draw_diag"` for diagonal mass matrix adaptation using
