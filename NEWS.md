@@ -2,6 +2,8 @@
 
 * Updated BridgeStan to 2.9.0. Set `BRIDGESTAN` to use a local source tree.
   Recompile models built with earlier BridgeStan versions.
+* BridgeStan now initializes explicit `init` values and checks the log density.
+  Seeded random starts can change. `init = NULL` is unchanged.
 * macOS builds now use core TBB without replacing R's allocator or patching
   BridgeStan sources.
 

@@ -100,6 +100,10 @@
 #'       `num_chains` JSON file paths (CmdStan-style). Parsed values are
 #'       treated as constrained named lists.}
 #'   }
+#'   BridgeStan validates explicit starts against the model and retries random
+#'   initialization up to 100 times. When one parameter bounds another, supply
+#'   both together: randomly filling the second may never satisfy the bounds.
+#'   Seeded random starts can differ from nutpieR versions before 1.10.0.
 #'   No jitter is applied; starting points are used exactly (after any
 #'   random fill for partial constrained inits). Use [nutpie_unconstrain()] to
 #'   inspect unconstrained coordinates, not to supply `init`: numeric `init`

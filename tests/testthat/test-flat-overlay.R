@@ -48,20 +48,11 @@ test_that("flat_overlay errors on unknown parameter", {
   )
 })
 
-test_that("flat_overlay errors on missing name without defaults", {
+test_that("flat_overlay errors on missing name", {
   expect_error(
     nutpieR:::flat_overlay(list(sigma = 1), c("mu", "sigma")),
     "Missing required"
   )
-})
-
-test_that("flat_overlay fills gaps from defaults", {
-  out <- nutpieR:::flat_overlay(
-    list(sigma = 7),
-    c("mu", "sigma"),
-    defaults = c(42, 99)
-  )
-  expect_equal(out, c(42, 7))
 })
 
 test_that("flat_overlay errors on shape mismatch", {
@@ -71,13 +62,6 @@ test_that("flat_overlay errors on shape mismatch", {
       c("theta.1", "theta.2", "theta.3")
     ),
     "2 values but expected 3"
-  )
-})
-
-test_that("flat_overlay errors on defaults length mismatch", {
-  expect_error(
-    nutpieR:::flat_overlay(list(), c("a", "b"), defaults = c(1, 2, 3)),
-    "defaults length"
   )
 })
 

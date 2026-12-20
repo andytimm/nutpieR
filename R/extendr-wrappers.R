@@ -130,6 +130,10 @@ bs_ndim_unc <- function(handle) .Call(wrap__bs_ndim_unc, handle)
 #' @noRd
 bs_ndim_block <- function(handle) .Call(wrap__bs_ndim_block, handle)
 
+#' Initialize an unconstrained position from JSON, randomizing missing parameters.
+#' @noRd
+bs_param_initialize <- function(handle, json, seed, radius) .Call(wrap__bs_param_initialize, handle, json, seed, radius)
+
 #' Map a flat block-level constrained vector (length `bs_ndim_block()`,
 #' BridgeStan column-major / last-index-major order) to the unconstrained
 #' space. No JSON parsing.

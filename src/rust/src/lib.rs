@@ -1118,6 +1118,37 @@ fn bs_ndim_block(handle: ExternalPtr<model::BSHandle>) -> i32 {
     handle.ndim_block as i32
 }
 
+/// Initialize an unconstrained position from JSON, randomizing missing parameters.
+/// @noRd
+#[extendr]
+fn bs_param_initialize(
+    handle: ExternalPtr<model::BSHandle>,
+    json: &str,
+    seed: i32,
+    radius: f64,
+) -> Vec<f64> {
+    or_throw(bs_param_initialize_impl(handle, json, seed, radius))
+}
+
+fn bs_param_initialize_impl(
+    handle: ExternalPtr<model::BSHandle>,
+    json: &str,
+    seed: i32,
+    radius: f64,
+) -> Result<Vec<f64>> {
+    if !radius.is_finite() || radius < 0.0 {
+        return Err(Error::Other("radius must be finite and nonnegative".into()));
+    }
+    let json = std::ffi::CString::new(json).map_err(r_err)?;
+    let mut rng = handle.model.new_rng(check_seed(seed)?).map_err(r_err)?;
+    let mut out = vec![0.0; handle.ndim_unc];
+    handle
+        .model
+        .param_initialize(&mut rng, json, radius, 100, true, &mut out)
+        .map_err(r_err)?;
+    Ok(out)
+}
+
 /// Map a flat block-level constrained vector (length `bs_ndim_block()`,
 /// BridgeStan column-major / last-index-major order) to the unconstrained
 /// space. No JSON parsing.
@@ -1433,6 +1464,7 @@ extendr_module! {
     fn bs_unc_names;
     fn bs_ndim_unc;
     fn bs_ndim_block;
+    fn bs_param_initialize;
     fn bs_param_unconstrain;
     fn bs_param_constrain;
     fn bs_param_constrain_block;
