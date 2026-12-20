@@ -4,7 +4,9 @@
   step sizes, divergences and gradient counts. Multiline progress requires
   cli >= 3.6.6.9000 and an ANSI-capable terminal, RStudio 2026.06.0+242 or
   later, or the Positron R Console (no minimum version checked by cli).
-  Older cli versions retain the original progress bar.
+  The current CRAN release (cli 3.6.6) retains the original progress bar.
+  To try multiline progress, install the development version with
+  `pak::pak("r-lib/cli")`.
 * Added experimental WALNUTS sampling via `walnuts = TRUE`. WALNUTS can help
   with particularly difficult posterior geometry, but this experimental
   version can mix poorly even without divergences. Check R-hat and ESS

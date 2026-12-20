@@ -101,12 +101,18 @@ nutpie_warmup_diagnostics(draws)
 
 ### Progress reporting
 
+The current CRAN release of `cli` (3.6.6) uses the original progress bar.
+To try per-chain bars, install the development version and restart R:
+
+```r
+pak::pak("r-lib/cli")
+```
+
 Per-chain bars require `cli >= 3.6.6.9000` and an ANSI-capable terminal,
 the RStudio Console (RStudio 2026.06.0+242 or later), or the Positron R
 Console. For Positron, `cli` checks `.Platform$GUI == "Positron"` rather
 than a build number. Run `cli::is_ansi_tty()` in the console to check
-support. Older `cli` versions and custom `chain_format` strings keep the
-original progress bar.
+support. Custom `chain_format` strings keep the original progress bar.
 
 ### Sampling parameters
 
