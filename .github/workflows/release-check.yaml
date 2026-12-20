@@ -30,6 +30,9 @@ jobs:
         if: runner.os == 'Windows'
         run: rustup target add x86_64-pc-windows-gnu
       - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          dependencies: '"hard"'
+          extra-packages: any::testthat, any::withr, any::callr
       - name: Install release build
         run: R CMD INSTALL .
       - name: Compile Stan and sample
